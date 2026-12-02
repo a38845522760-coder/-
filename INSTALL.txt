@@ -1,0 +1,8 @@
+یک‌بار نصب:
+1) ZIP را استخراج کن.
+2) .github/workflows/build-apk.yml را در همین مسیر مخزن GitHub جایگزین فایل هم‌نام کن.
+3) README.md را در ریشه مخزن جایگزین کن.
+4) Commit to main.
+5) Actions > Build All Bat APK > Run workflow.
+
+از این به بعد هر بار فقط Run workflow را بزن. فایل‌های Space در همان اجرا از آخرین commit دریافت می‌شوند؛ نیازی به تغییر کد در هر بار اجرا نیست.
