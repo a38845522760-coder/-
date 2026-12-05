@@ -1,0 +1,482 @@
+name: Build All Bat APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-apk.yml"
+      - "all-bat-android-source.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: all-bat-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Sync Hugging Face source and build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s all-bat-android-source.zip || {
+            echo "::error::all-bat-android-source.zip is missing or empty."
+            exit 1
+          }
+          rm -rf /tmp/allbat-source
+          mkdir -p /tmp/allbat-source
+          unzip -q all-bat-android-source.zip -d /tmp/allbat-source
+          SOURCE_DIR="/tmp/allbat-source/all-bat-android"
+          test -s "$SOURCE_DIR/app/build.gradle.kts"
+          test -s "$SOURCE_DIR/scripts/prepare_web_assets.py"
+          test -s "$SOURCE_DIR/app/src/main/AndroidManifest.xml"
+          cp -a "$SOURCE_DIR"/. .
+          test -s app/build.gradle.kts
+          test -s settings.gradle.kts
+          test -s scripts/prepare_web_assets.py
+          echo "Native Android source extracted successfully."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Resolve one immutable Space revision, then download every file from that revision.
+      - name: Download latest Hugging Face Space snapshot
+        id: hf-sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path, PurePosixPath
+
+          SPACE_ID = "Mohamad1039/Bot.gemini"
+          API_ROOT = f"https://huggingface.co/api/spaces/{SPACE_ID}"
+          DEST = Path("huggingface-space")
+          MAX_FILE_BYTES = 50 * 1024 * 1024
+          MAX_TOTAL_BYTES = 200 * 1024 * 1024
+          MAX_FILES = 1000
+
+          def get(url: str, attempts: int = 4):
+              last = None
+              for attempt in range(attempts):
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent": "AllBat-Android-Builder/1.0",
+                          "Cache-Control": "no-cache",
+                          "Accept": "application/json, */*",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=90) as response:
+                          return response.read()
+                  except Exception as exc:
+                      last = exc
+                      if attempt + 1 < attempts:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f"Request failed after retries: {url}: {last}")
+
+          info = json.loads(get(f"{API_ROOT}?_={int(time.time())}").decode("utf-8"))
+          revision = str(info.get("sha") or "").strip()
+          if not revision:
+              raise SystemExit("Hugging Face API did not return the Space commit SHA.")
+
+          tree_url = f"{API_ROOT}/tree/{revision}?recursive=true&expand=false&limit={MAX_FILES}"
+          tree = json.loads(get(tree_url).decode("utf-8"))
+          if not isinstance(tree, list) or not tree:
+              raise SystemExit("Hugging Face Space tree is empty or has an unexpected format.")
+          if len(tree) >= MAX_FILES:
+              raise SystemExit(f"Space has at least {MAX_FILES} entries; refusing a possibly incomplete snapshot.")
+
+          files = [entry for entry in tree if entry.get("type") == "file" and entry.get("path")]
+          if not files:
+              raise SystemExit("No files were found in the Hugging Face Space tree.")
+
+          import shutil
+          if DEST.exists():
+              shutil.rmtree(DEST)
+          DEST.mkdir(parents=True, exist_ok=True)
+
+          downloaded = []
+          total_bytes = 0
+          for entry in sorted(files, key=lambda item: item["path"]):
+              remote_path = str(entry["path"])
+              relative = PurePosixPath(remote_path)
+              if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                  raise SystemExit(f"Unsafe path returned by Hugging Face: {remote_path!r}")
+
+              expected_size = int(entry.get("size") or 0)
+              if expected_size > MAX_FILE_BYTES:
+                  raise SystemExit(f"Space file is too large: {remote_path} ({expected_size} bytes)")
+              if total_bytes + expected_size > MAX_TOTAL_BYTES:
+                  raise SystemExit("Hugging Face snapshot exceeds the 200 MiB safety limit.")
+
+              encoded_path = urllib.parse.quote(remote_path, safe="/")
+              file_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/{encoded_path}?download=true"
+              content = get(file_url)
+              if expected_size and len(content) != expected_size:
+                  raise SystemExit(
+                      f"Incomplete download for {remote_path}: expected {expected_size} bytes, "
+                      f"received {len(content)} bytes."
+                  )
+
+              target = DEST.joinpath(*relative.parts)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(content)
+              total_bytes += len(content)
+              downloaded.append({
+                  "path": remote_path,
+                  "size": len(content),
+                  "sha256": hashlib.sha256(content).hexdigest(),
+              })
+              print(f"Synced {remote_path} ({len(content)} bytes)")
+
+          required = ("app.py", "index.html", "requirements.txt")
+          missing = [name for name in required if not (DEST / name).is_file()]
+          if missing:
+              raise SystemExit("Required Space files are missing: " + ", ".join(missing))
+          if (DEST / "app.py").stat().st_size < 1_000_000:
+              raise SystemExit("Downloaded app.py is unexpectedly small; refusing an incomplete source snapshot.")
+          if (DEST / "index.html").stat().st_size < 500_000:
+              raise SystemExit("Downloaded index.html is unexpectedly small; refusing an incomplete UI snapshot.")
+
+          manifest = {
+              "space_id": SPACE_ID,
+              "revision": revision,
+              "file_count": len(downloaded),
+              "total_bytes": total_bytes,
+              "files": downloaded,
+          }
+          (DEST / ".hf-sync-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"revision={revision}\n")
+              output.write(f"file_count={len(downloaded)}\n")
+          print(f"Synchronized {SPACE_ID}@{revision}: {len(downloaded)} files, {total_bytes} bytes.")
+          PY
+
+      - name: Validate and prepare the synchronized Web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' PY_FILES < <(find huggingface-space -type f -name '*.py' -print0)
+          if [ "${#PY_FILES[@]}" -gt 0 ]; then
+            python -m py_compile "${PY_FILES[@]}"
+          fi
+          python -m py_compile scripts/prepare_web_assets.py
+
+          if [ -f app/src/main/assets/native-bridge.js ]; then
+            node --check app/src/main/assets/native-bridge.js
+          fi
+
+          # The old Android validator required a helper name that the current UI no longer uses.
+          # The current UI streams incrementally through fxStream + requestAnimationFrame + appendData.
+          # Make the asset-preparer consume the exact pinned local snapshot downloaded above.
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("scripts/prepare_web_assets.py")
+          source = path.read_text(encoding="utf-8")
+
+          source_anchor = 'SOURCE_URL = os.environ.get("ALLBAT_HTML_SOURCE_URL", DEFAULT_SOURCE_URL)\n'
+          synced_constants = (
+              source_anchor
+              + 'SYNCED_HTML = ROOT / "huggingface-space" / "index.html"\n'
+              + 'SYNCED_FEEDBACK_SOURCE = ROOT / "huggingface-space" / "mini_feedback.py"\n'
+          )
+          if "SYNCED_HTML = ROOT / \"huggingface-space\" / \"index.html\"" not in source:
+              if source.count(source_anchor) != 1:
+                  raise SystemExit("Could not locate SOURCE_URL declaration in prepare_web_assets.py")
+              source = source.replace(source_anchor, synced_constants, 1)
+
+          # Use the feedback code from the same pinned HF revision. If it is
+          # absent or malformed, the original bundled widget remains the fallback.
+          feedback_pattern = re.compile(
+              r'(?m)^        request = urllib\.request\.Request\(FEEDBACK_SOURCE_URL, headers=\{"User-Agent": "AllBatAndroidBuilder/1\.0"\}\)\n'
+              r'        with urllib\.request\.urlopen\(request, timeout=30\) as response:\n'
+              r'            source = response\.read\(2 \* 1024 \* 1024\)\.decode\("utf-8-sig"\)\n'
+          )
+          feedback_replacement = (
+              "        if SYNCED_FEEDBACK_SOURCE.is_file():\n"
+              "            source = SYNCED_FEEDBACK_SOURCE.read_text(encoding=\"utf-8-sig\")\n"
+              "            print(\"Voting widget: using the pinned Hugging Face snapshot\")\n"
+              "        else:\n"
+              "            raise FileNotFoundError(\"mini_feedback.py is not present in the pinned HF snapshot\")\n"
+          )
+          if "SYNCED_FEEDBACK_SOURCE.is_file()" not in source:
+              source, count = feedback_pattern.subn(lambda _match: feedback_replacement, source, count=1)
+              if count != 1:
+                  raise SystemExit("Could not locate feedback-widget fetch block in prepare_web_assets.py")
+
+          # The Android build must package the exact index.html downloaded at
+          # the pinned revision above, never fetch a second, moving main branch.
+          html_pattern = re.compile(
+              r'(?m)^        with urllib\.request\.urlopen\(request, timeout=60\) as response:\n'
+              r'            final_url = response\.geturl\(\)\n'
+              r'            raw = response\.read\(MAX_HTML_BYTES \+ 1\)\n'
+          )
+          html_replacement = (
+              "        if SYNCED_HTML.is_file():\n"
+              "            raw = SYNCED_HTML.read_bytes()\n"
+              "            final_url = \"huggingface-space/index.html (pinned snapshot)\"\n"
+              "            print(\"Android UI: using the pinned Hugging Face snapshot\")\n"
+              "        else:\n"
+              "            with urllib.request.urlopen(request, timeout=60) as response:\n"
+              "                final_url = response.geturl()\n"
+              "                raw = response.read(MAX_HTML_BYTES + 1)\n"
+          )
+          if "if SYNCED_HTML.is_file():" not in source:
+              source, count = html_pattern.subn(lambda _match: html_replacement, source, count=1)
+              if count != 1:
+                  raise SystemExit("Could not locate HTML fetch block in prepare_web_assets.py")
+
+          # The former marker described a removed helper. Verify the actual
+          # current incremental renderer instead of inserting a fake no-op.
+          obsolete = '"textnode.appenddata(next.slice(previous.length))",'
+          current_contract = (
+              '"function fxstream(el,target)", '
+              '"requestanimationframe(step)", '
+              '"appenddata(goal.slice(cur.length,end))",'
+          )
+          if obsolete in source:
+              source = source.replace(obsolete, current_contract, 1)
+          elif '"function fxstream(el,target)"' not in source:
+              raise SystemExit("Could not locate obsolete streaming marker in required_ui_markers")
+
+          path.write_text(source, encoding="utf-8", newline="")
+          print("prepare_web_assets.py now consumes the pinned Space snapshot and validates its actual streaming renderer.")
+          PY
+
+          python -m py_compile scripts/prepare_web_assets.py
+
+          # Protect native Android sources/configuration; the Web UI asset itself is intentionally rebuilt.
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          roots = [
+              Path("app/src/main/AndroidManifest.xml"),
+              Path("app/src/main/java"),
+              Path("app/src/main/kotlin"),
+              Path("app/src/main/res"),
+              Path("app/src/main/assets/native-bridge.js"),
+              Path("app/build.gradle.kts"),
+              Path("build.gradle.kts"),
+              Path("settings.gradle.kts"),
+              Path("gradle.properties"),
+          ]
+          snapshot = {}
+          for root in roots:
+              if root.is_file():
+                  snapshot[root.as_posix()] = hashlib.sha256(root.read_bytes()).hexdigest()
+              elif root.is_dir():
+                  for item in sorted(p for p in root.rglob("*") if p.is_file()):
+                      snapshot[item.as_posix()] = hashlib.sha256(item.read_bytes()).hexdigest()
+          if not snapshot:
+              raise SystemExit("Native Android preservation snapshot is empty.")
+          Path("/tmp/allbat-native-before.json").write_text(
+              json.dumps(snapshot, sort_keys=True), encoding="utf-8"
+          )
+          print(f"Protected {len(snapshot)} native Android files/configuration entries.")
+          PY
+
+          python scripts/prepare_web_assets.py
+          test -s app/src/main/assets/index.html
+          test -s app/src/main/java/com/allbat/assistant/LiveSuperAgentEngine.kt
+          python scripts/validate_device_tool_contract.py
+          python scripts/validate_update_contract.py
+
+          python - <<'PY'
+          from pathlib import Path
+          content = Path("app/src/main/assets/index.html").read_text(encoding="utf-8").lower()
+          required = (
+              "function fxstream(el,target)",
+              "requestanimationframe(step)",
+              "appenddata(goal.slice(cur.length,end))",
+              "streaming-performance-v1",
+              "streaming-plain",
+          )
+          missing = [marker for marker in required if marker not in content]
+          if missing:
+              raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
+          print("Prepared WebView UI verified against the current incremental-streaming implementation.")
+          PY
+
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          before = json.loads(Path("/tmp/allbat-native-before.json").read_text(encoding="utf-8"))
+          changed, missing = [], []
+          for name, old_hash in before.items():
+              path = Path(name)
+              if not path.is_file():
+                  missing.append(name)
+              elif hashlib.sha256(path.read_bytes()).hexdigest() != old_hash:
+                  changed.append(name)
+          if missing or changed:
+              details = []
+              if missing:
+                  details.append("missing: " + ", ".join(missing[:20]))
+              if changed:
+                  details.append("modified: " + ", ".join(changed[:20]))
+              raise SystemExit("Native Android preservation check failed — " + " | ".join(details))
+          print(f"Native Android preservation verified ({len(before)} files unchanged).")
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
+
+      - name: Prepare Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_MODE=wrapper" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_MODE=standalone" >> "$GITHUB_ENV"
+            if ! command -v gradle >/dev/null 2>&1; then
+              mkdir -p "$RUNNER_TEMP/gradle"
+              curl --fail --location --retry 3 \
+                https://services.gradle.org/distributions/gradle-8.9-bin.zip \
+                --output "$RUNNER_TEMP/gradle/gradle.zip"
+              unzip -q "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
+              echo "$RUNNER_TEMP/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - name: Validate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s settings.gradle.kts
+          test -s build.gradle.kts
+          test -s app/build.gradle.kts
+          if [ "$GRADLE_MODE" = "wrapper" ]; then
+            ./gradlew --version
+          else
+            gradle --version
+          fi
+
+      - name: Build APK (Release when keystore secrets exist, else Debug)
+        shell: bash
+        env:
+          ALLBAT_KEYSTORE_BASE64: ${{ secrets.ALLBAT_KEYSTORE_BASE64 }}
+          ALLBAT_KEYSTORE_PASSWORD: ${{ secrets.ALLBAT_KEYSTORE_PASSWORD }}
+          ALLBAT_KEY_ALIAS: ${{ secrets.ALLBAT_KEY_ALIAS }}
+          ALLBAT_KEY_PASSWORD: ${{ secrets.ALLBAT_KEY_PASSWORD }}
+          ALLBAT_SIGNING_CERT_SHA256: ${{ secrets.ALLBAT_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          TASK="assembleDebug"
+          OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ -n "${ALLBAT_KEYSTORE_BASE64:-}" ] && [ -n "${ALLBAT_KEYSTORE_PASSWORD:-}" ] && [ -n "${ALLBAT_KEY_ALIAS:-}" ] && [ -n "${ALLBAT_SIGNING_CERT_SHA256:-}" ]; then
+            mkdir -p app/keystore
+            echo "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12
+            export ALLBAT_KEYSTORE_FILE="app/keystore/allbat-update.p12"
+            TASK="assembleRelease"
+            OUT_APK="app/build/outputs/apk/release/app-release.apk"
+          fi
+          echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
+          if [ "$GRADLE_MODE" = "wrapper" ]; then
+            ./gradlew --no-daemon --stacktrace clean "$TASK"
+          else
+            gradle --no-daemon --stacktrace clean "$TASK"
+          fi
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="${BUILT_APK_PATH:-app/build/outputs/apk/debug/app-debug.apk}"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::APK was not generated."
+            find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+
+      - name: Package synchronized Android and Hugging Face source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          root = Path(".")
+          output = Path("all-bat-android-source-synced.zip")
+          skip_dirs = {".git", ".github", ".gradle", ".idea", "build"}
+          skip_files = {"all-bat-android-source.zip", output.name}
+          with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=8) as archive:
+              for path in sorted(root.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  relative = path.relative_to(root)
+                  if any(part in skip_dirs for part in relative.parts):
+                      continue
+                  if relative.parts[:2] == ("app", "build") or path.name in skip_files:
+                      continue
+                  archive.write(path, (Path("all-bat-android") / relative).as_posix())
+          if not output.is_file() or output.stat().st_size == 0:
+              raise SystemExit("Synchronized source ZIP was not created.")
+          print(f"Created {output} ({output.stat().st_size} bytes)")
+          PY
+          unzip -t all-bat-android-source-synced.zip
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-bat-debug-apk
+          path: ${{ env.BUILT_APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload synchronized source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-bat-android-source-synced
+          path: all-bat-android-source-synced.zip
+          if-no-files-found: error
+          retention-days: 30
