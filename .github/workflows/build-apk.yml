@@ -303,17 +303,15 @@ jobs:
         run: |
           set -euo pipefail
           java -version
-          if true; then
-            echo "GRADLE_MODE=standalone" >> "$GITHUB_ENV"
-            if true; then
-              mkdir -p "$RUNNER_TEMP/gradle"
-              curl --fail --location --retry 3 \
-                https://services.gradle.org/distributions/gradle-8.9-bin.zip \
-                --output "$RUNNER_TEMP/gradle/gradle.zip"
-              unzip -q "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
-              echo "$RUNNER_TEMP/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
-            fi
-          fi
+          # The ZIP intentionally ships no Gradle wrapper, so CI always uses
+          # standalone Gradle 8.9 (the minimum for AGP 8.7.3 in
+          # build.gradle.kts) on JDK 17.
+          mkdir -p "$RUNNER_TEMP/gradle"
+          curl --fail --location --retry 3 \
+            https://services.gradle.org/distributions/gradle-8.9-bin.zip \
+            --output "$RUNNER_TEMP/gradle/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          echo "$RUNNER_TEMP/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
 
       - name: Validate Android project
         shell: bash
@@ -322,11 +320,7 @@ jobs:
           test -s settings.gradle.kts
           test -s build.gradle.kts
           test -s app/build.gradle.kts
-          if [ "$GRADLE_MODE" = "wrapper" ]; then
-            ./gradlew --version
-          else
-            gradle --version
-          fi
+          gradle --version
 
       - name: Build APK (Release when keystore secrets exist, else Debug)
         shell: bash
@@ -378,10 +372,50 @@ jobs:
             if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12 \
                 && [ -s app/keystore/allbat-update.p12 ]; then
               export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
-              BUILD_TYPE="release"
-              TASK="assembleRelease"
-              OUT_APK="app/build/outputs/apk/release/app-release.apk"
-              ARTIFACT_NAME="all-bat-release-apk"
+              # All 4 secrets are present and well-formed, but they can still
+              # be wrong together (corrupt keystore, wrong password/alias, or
+              # a certificate pin that does not match the keystore). The last
+              # case would even build a release APK that AppSignatureVerifier
+              # then refuses to open. Validate with keytool (JDK 17, set up
+              # above) and fall back to Debug with a loud warning on definite
+              # invalidity instead of failing the whole build. Only positive
+              # evidence downgrades: if keytool is absent or its output cannot
+              # be parsed, the release build proceeds exactly as before.
+              # keytool output itself is never printed (it contains the
+              # certificate fingerprint).
+              KEYSTORE_OK=1
+              if command -v keytool >/dev/null 2>&1; then
+                if KEYTOOL_OUT="$(keytool -list -v \
+                    -keystore app/keystore/allbat-update.p12 \
+                    -storetype PKCS12 \
+                    -storepass "$ALLBAT_KEYSTORE_PASSWORD" \
+                    -alias "$ALLBAT_KEY_ALIAS" 2>/dev/null)"; then
+                  ENTRY_TYPE="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*Entry type:[[:space:]]*//p' | head -n 1)"
+                  ACTUAL_CERT_SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+                  EXPECTED_CERT_SHA256="$(printf '%s' "$ALLBAT_SIGNING_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+                  if [ -n "$ENTRY_TYPE" ] && [ "$ENTRY_TYPE" != "PrivateKeyEntry" ]; then
+                    INVALID_SIGNING_SECRETS+=("ALLBAT_KEY_ALIAS(not-a-private-key-entry)")
+                    KEYSTORE_OK=0
+                  elif [[ "$ACTUAL_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+                      && [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+                    INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256(mismatch-with-keystore)")
+                    KEYSTORE_OK=0
+                  fi
+                else
+                  INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64/ALLBAT_KEYSTORE_PASSWORD/ALLBAT_KEY_ALIAS(keystore-could-not-be-opened)")
+                  KEYSTORE_OK=0
+                fi
+                unset KEYTOOL_OUT
+              fi
+              if [ "$KEYSTORE_OK" -eq 1 ]; then
+                BUILD_TYPE="release"
+                TASK="assembleRelease"
+                OUT_APK="app/build/outputs/apk/release/app-release.apk"
+                ARTIFACT_NAME="all-bat-release-apk"
+              else
+                rm -f app/keystore/allbat-update.p12
+                unset ALLBAT_KEYSTORE_FILE
+              fi
             else
               INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64")
               rm -f app/keystore/allbat-update.p12
@@ -417,7 +451,7 @@ jobs:
               {
                 echo "## ⚠️ APK build type: Debug (incomplete signing)"
                 echo ""
-                echo "Only $SIGNING_PRESENT of the 4 required signing secrets are present, so a **Debug** APK was built instead of failing."
+                echo "Signing secrets are incomplete or invalid ($SIGNING_PRESENT of the 4 required secrets present), so a **Debug** APK was built instead of failing."
                 echo ""
                 echo "- Missing secrets: \`$MISSING_LIST\`"
                 echo "- Invalid secrets: \`$INVALID_LIST\`"
@@ -429,11 +463,7 @@ jobs:
           echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
           echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
           echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
-          if [ "$GRADLE_MODE" = "wrapper" ]; then
-            ./gradlew --no-daemon --stacktrace clean "$TASK"
-          else
-            gradle --no-daemon --stacktrace clean "$TASK"
-          fi
+          gradle --no-daemon --stacktrace clean "$TASK"
 
       - name: Verify APK
         shell: bash
