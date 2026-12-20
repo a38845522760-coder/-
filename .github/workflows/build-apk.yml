@@ -21,6 +21,10 @@ jobs:
     name: Sync Hugging Face source and build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      build_type: ${{ steps.build.outputs.build_type }}
+      version_name: ${{ steps.build.outputs.version_name }}
+      version_code: ${{ steps.build.outputs.version_code }}
     # Defaults so the always() verify/upload steps still have a sane path
     # and artifact name when an early step fails before the build step
     # writes the real values to GITHUB_ENV.
@@ -187,6 +191,44 @@ jobs:
                       out.write("## \u26a0\ufe0f Bundled UI fallback\n\n")
                       out.write("The Hugging Face Space UI could not be downloaded, so the APK was built with the `index.html` bundled in `all-bat-android-source.zip`. Re-run the workflow to sync the latest Space UI.\n")
 
+          def ui_build_of(content: bytes):
+              text = content[:262144].decode("utf-8", errors="ignore")
+              for tag in re.finditer(r"<meta\b[^>]*>", text, re.I):
+                  name = re.search(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if not name or (name.group(1) or name.group(2) or name.group(3) or "").lower() != "allbat-ui-build":
+                      continue
+                  content_m = re.search(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if not content_m:
+                      return None
+                  raw = (content_m.group(1) or content_m.group(2) or content_m.group(3) or "").strip().strip(">").strip('"').strip("'")
+                  parts = raw.split(".")
+                  return tuple(int(x) for x in parts) if parts and all(x.isdigit() for x in parts) else None
+              return None
+
+          # A downloaded-but-bad Space UI (stale deploy, error page, missing
+          # marker, downgrade vs the bundled UI) falls back to the bundled
+          # UI exactly like a download failure; prepare_web_assets.py then
+          # re-validates whichever copy was chosen.
+          if ui_source == "huggingface":
+              downloaded_build = ui_build_of(index_content)
+              bundled_build = ui_build_of(BUNDLED_INDEX.read_bytes()) if BUNDLED_INDEX.is_file() else None
+              problem = None
+              if len(index_content) < 500_000:
+                  problem = f"index.html is unexpectedly small ({len(index_content)} bytes)"
+              elif downloaded_build is None:
+                  problem = "Space UI has no parseable allbat-ui-build marker"
+              elif downloaded_build < (20261220, 17):
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.17"
+              elif bundled_build and downloaded_build < bundled_build:
+                  problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
+              if problem:
+                  print(f"::warning title=Bundled UI fallback::{problem}; building with the index.html bundled in all-bat-android-source.zip instead.")
+                  if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
+                      raise SystemExit(problem + " and the ZIP has no bundled index.html to fall back to.")
+                  index_content = BUNDLED_INDEX.read_bytes()
+                  revision = ""
+                  ui_source = "bundled-fallback"
+
           if len(index_content) < 500_000:
               raise SystemExit(f"index.html is unexpectedly small ({len(index_content)} bytes); refusing an incomplete UI snapshot.")
           (DEST / "index.html").write_bytes(index_content)
@@ -251,7 +293,7 @@ jobs:
             echo "::error::ZIP prepare_web_assets.py is not coordinated with this workflow (missing pinned-snapshot support). Upload the matching all-bat-android-source.zip together with this workflow."
             exit 1
           }
-          grep -q 'node.appenddata(text.slice(old._text.length))' scripts/prepare_web_assets.py || {
+          grep -q 'appenddata(text.slice(old._text.length))' scripts/prepare_web_assets.py || {
             echo "::error::ZIP prepare_web_assets.py streaming marker is not coordinated with the current UI."
             exit 1
           }
@@ -294,28 +336,54 @@ jobs:
           print(f"Protected {len(snapshot)} native Android files/configuration entries.")
           PY
 
-          python scripts/prepare_web_assets.py
+          # Strict supply-chain gate: the bridged WebView must not load code
+          # from unlisted hosts (tapi.bale.ai is allowlisted and emptied
+          # natively). A new external host fails the build for review
+          # instead of shipping silently.
+          ALLBAT_STRICT_HTML=1 python scripts/prepare_web_assets.py
           test -s app/src/main/assets/index.html
           test -s app/src/main/java/com/allbat/assistant/LiveSuperAgentEngine.kt
           python scripts/validate_device_tool_contract.py
           python scripts/validate_update_contract.py
 
           python - <<'PY'
+          import re
           from pathlib import Path
-          content = Path("app/src/main/assets/index.html").read_text(encoding="utf-8").lower()
+          content = Path("app/src/main/assets/index.html").read_text(encoding="utf-8")
+          lower = content.lower()
           required = (
-              "node.appenddata(text.slice(old._text.length))",
+              "appenddata(text.slice(old._text.length))",
               "streaming-performance-v1",
               "streaming-plain",
               "voice-echo-gate-v59",
               "barge-prefix-buffer-v59",
               "caption-speaker-v59",
-              "20261220.16",
           )
-          missing = [marker for marker in required if marker not in content]
+          missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          print("Prepared WebView UI verified against the current streaming + voice echo-gate/barge implementation.")
+          # UI build is a floor (>= 20261220.17), never an exact pin, so a
+          # future coordinated UI does not break this workflow. The bundled
+          # fallback may still be the previous build until the coordinator
+          # syncs the final index into the ZIP; that path warns in
+          # prepare_web_assets.py instead of hard-failing here.
+          build = None
+          for tag in re.finditer(r"<meta\b[^>]*>", content[:262144], re.I):
+              name = re.search(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+              if name and (name.group(1) or name.group(2) or name.group(3) or "").lower() == "allbat-ui-build":
+                  m = re.search(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if m:
+                      raw = (m.group(1) or m.group(2) or m.group(3) or "").strip().strip(">")
+                      parts = raw.split(".")
+                      if parts and all(x.isdigit() for x in parts):
+                          build = tuple(int(x) for x in parts)
+                  break
+          if build is None:
+              raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
+          if build < (20261220, 17):
+              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.17 (bundled fallback). Sync the final index.html into the ZIP.")
+          else:
+              print(f"Prepared WebView UI verified: build {build} >= 20261220.17, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -391,6 +459,7 @@ jobs:
           gradle --version
 
       - name: Build APK (Release when keystore secrets exist, else Debug)
+        id: build
         shell: bash
         env:
           ALLBAT_KEYSTORE_BASE64: ${{ secrets.ALLBAT_KEYSTORE_BASE64 }}
@@ -563,6 +632,19 @@ jobs:
           echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
           echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
           echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
+          # Version identity for the APK and the release manifest: read the
+          # coordinated default from build.gradle.kts and pass it explicitly
+          # (ALLBAT_VERSION_NAME used to never be set in CI).
+          ALLBAT_VERSION_NAME="$(grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' app/build.gradle.kts | head -n 1 | tr -d '"')"
+          test -n "$ALLBAT_VERSION_NAME"
+          export ALLBAT_VERSION_NAME
+          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 10 + (GITHUB_RUN_ATTEMPT > 9 ? 9 : GITHUB_RUN_ATTEMPT)))
+          {
+            echo "build_type=$BUILD_TYPE"
+            echo "version_name=$ALLBAT_VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building All Bat $ALLBAT_VERSION_NAME (versionCode $VERSION_CODE, $BUILD_TYPE)"
           set +e
           gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee apk-build.log
           GRADLE_STATUS=${PIPESTATUS[0]}
@@ -582,6 +664,7 @@ jobs:
             echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
             echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
             echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
+            echo "build_type=debug" >> "$GITHUB_OUTPUT"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
               {
                 echo ""
@@ -597,7 +680,15 @@ jobs:
           fi
           exit "$GRADLE_STATUS"
 
+      - name: Remove signing keystore from runner
+        if: always()
+        shell: bash
+        run: |
+          rm -f app/keystore/allbat-update.p12
+          rmdir app/keystore 2>/dev/null || true
+
       - name: Verify APK
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -643,17 +734,30 @@ jobs:
                   raise SystemExit("APK contains no classes*.dex")
               index = archive.read("assets/index.html").decode("utf-8", errors="replace").lower()
           required_markers = (
-              "node.appenddata(text.slice(old._text.length))",
+              "appenddata(text.slice(old._text.length))",
               "streaming-performance-v1",
               "voice-echo-gate-v59",
               "barge-prefix-buffer-v59",
               "caption-speaker-v59",
-              "20261220.16",
               "__allbatnativebridgeinstalled",
           )
           missing = [marker for marker in required_markers if marker not in index]
           if missing:
               raise SystemExit("APK assets/index.html is missing prepared-UI markers: " + ", ".join(missing))
+          import re
+          build = None
+          for tag in re.finditer(r"<meta\b[^>]*>", index[:262144]):
+              if "allbat-ui-build" in tag.group(0):
+                  m = re.search(r"content\s*=\s*[\"']([0-9]+(?:\.[0-9]+)*)[\"']", tag.group(0))
+                  if m:
+                      build = tuple(int(x) for x in m.group(1).split("."))
+                  break
+          if build is None:
+              raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
+          if build < (20261220, 17):
+              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.17 (bundled fallback).")
+          else:
+              print(f"APK UI build {build} >= 20261220.17.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
@@ -722,7 +826,7 @@ jobs:
         with:
           name: ${{ env.APK_ARTIFACT_NAME || 'all-bat-debug-apk' }}
           path: ${{ env.BUILT_APK_PATH }}
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
       - name: Upload synchronized source artifact
@@ -742,3 +846,62 @@ jobs:
           path: apk-build.log
           if-no-files-found: warn
           retention-days: 14
+
+  publish-release:
+    name: Publish signed GitHub Release for in-app updates
+    needs: build
+    # Only a fully signed release build is ever published as an update.
+    # Debug/incomplete-signing builds stay as workflow artifacts and the
+    # in-app updater is honestly gated off in those installs; publishing a
+    # debug APK as AllBat.apk would fail every installed app's cert pin.
+    if: needs.build.outputs.build_type == 'release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: all-bat-release-apk
+          path: release-assets
+
+      - name: Create update.json and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK="$(find release-assets -name '*.apk' -type f | head -n 1)"
+          test -s "$APK"
+          cp "$APK" AllBat.apk
+          TAG="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          apk = Path("AllBat.apk")
+          tag = f"v{os.environ['VERSION_NAME']}-build.{os.environ['GITHUB_RUN_NUMBER']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+          manifest = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "packageName": "com.allbat.assistant",
+              "apkUrl": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/AllBat.apk",
+              "apkSha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+              "releaseNotes": f"All Bat {os.environ['VERSION_NAME']} (signed release build {os.environ['GITHUB_RUN_NUMBER']}).",
+          }
+          Path("update.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+          # Idempotent per run/attempt: a re-run of this job replaces assets
+          # on its own tag instead of failing or publishing a duplicate.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" AllBat.apk update.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" AllBat.apk update.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "All Bat $VERSION_NAME" \
+              --notes "Signed All Bat $VERSION_NAME (versionCode $VERSION_CODE). In-app updater manifest: update.json."
+          fi
+          echo "Published signed release $TAG with AllBat.apk + update.json."
