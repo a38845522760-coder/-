@@ -231,7 +231,7 @@ jobs:
               elif downloaded_build is None:
                   problem = "Space UI has no parseable allbat-ui-build marker"
               elif downloaded_build < (20261220, 39):
-                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.39"
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.40"
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
               if problem:
@@ -376,7 +376,7 @@ jobs:
           missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          # UI build is a floor (>= 20261220.39), never an exact pin, so a
+          # UI build is a floor (>= 20261220.40), never an exact pin, so a
           # future coordinated UI does not break this workflow. The bundled
           # fallback may still be the previous build until the coordinator
           # syncs the final index into the ZIP; that path warns in
@@ -395,9 +395,9 @@ jobs:
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
           if build < (20261220, 39):
-              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.39 (bundled fallback). Sync the final index.html into the ZIP.")
+              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.40 (bundled fallback). Sync the final index.html into the ZIP.")
           else:
-              print(f"Prepared WebView UI verified: build {build} >= 20261220.39, streaming + voice markers present.")
+              print(f"Prepared WebView UI verified: build {build} >= 20261220.40, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -520,8 +520,23 @@ jobs:
           TASK="assembleDebug"
           OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
           ARTIFACT_NAME="all-bat-debug-apk"
+          DEBUG_SIGNED_WITH_KEYSTORE=0
+          # The keystore trio alone (without the cert pin) still proves a
+          # consistent signer identity. Validate it whenever present: a
+          # debug APK signed with this keystore updates in place across
+          # builds and into the eventual release, unlike a plain CI debug
+          # APK whose random per-runner debug key can never update the
+          # previous install. The pin itself is never derived or faked:
+          # release still requires the user-configured fingerprint.
+          KEYSTORE_TRIO_PRESENT=1
+          for v in ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS; do
+            if [[ ! "${!v:-}" =~ [^[:space:]] ]]; then KEYSTORE_TRIO_PRESENT=0; fi
+          done
+          PIN_OK=1
+          if [[ ! "${ALLBAT_SIGNING_CERT_SHA256:-}" =~ [^[:space:]] ]]; then PIN_OK=0; fi
+          if [ "${#INVALID_SIGNING_SECRETS[@]}" -ne 0 ]; then PIN_OK=0; fi
 
-          if [ "${#MISSING_SIGNING_SECRETS[@]}" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
+          if [ "$KEYSTORE_TRIO_PRESENT" -eq 1 ]; then
             mkdir -p app/keystore
             if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/keystore/allbat-update.p12 \
                 && [ -s app/keystore/allbat-update.p12 ]; then
@@ -550,7 +565,7 @@ jobs:
                   if [ -n "$ENTRY_TYPE" ] && [ "$ENTRY_TYPE" != "PrivateKeyEntry" ]; then
                     INVALID_SIGNING_SECRETS+=("ALLBAT_KEY_ALIAS(not-a-private-key-entry)")
                     KEYSTORE_OK=0
-                  elif [[ "$ACTUAL_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+                  elif [ "$PIN_OK" -eq 1 ] && [[ "$ACTUAL_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
                       && [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
                     INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256(mismatch-with-keystore)")
                     KEYSTORE_OK=0
@@ -590,11 +605,17 @@ jobs:
                 fi
                 unset KEYTOOL_OUT
               fi
-              if [ "$KEYSTORE_OK" -eq 1 ]; then
+              if [ "$KEYSTORE_OK" -eq 1 ] && [ "$PIN_OK" -eq 1 ]; then
                 BUILD_TYPE="release"
                 TASK="assembleRelease"
                 OUT_APK="app/build/outputs/apk/release/app-release.apk"
                 ARTIFACT_NAME="all-bat-release-apk"
+              elif [ "$KEYSTORE_OK" -eq 1 ]; then
+                # Keystore valid, pin missing/invalid: debug build signed
+                # with the configured keystore (consistent signer, honest
+                # debug type, no in-app updater, no faked pin).
+                DEBUG_SIGNED_WITH_KEYSTORE=1
+                export ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY=1
               else
                 rm -f app/keystore/allbat-update.p12
                 unset ALLBAT_KEYSTORE_FILE
@@ -615,19 +636,27 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           else
-            # Never hand signing secrets to a debug build. In particular the
-            # release certificate pin must not be embedded in a debug-signed
-            # APK: AppSignatureVerifier would reject its own debug signature
-            # and the app would refuse to open. build.gradle.kts also clears
-            # the pin for the debug build type as a second line of defense.
-            unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
-              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE
+            # The cert pin must never be embedded in a debug APK
+            # (build.gradle.kts also clears it for debug). When the debug
+            # APK is signed with the configured keystore, Gradle still
+            # needs the keystore file/password/alias; the base64 blob and
+            # the pin are always dropped. Otherwise no signing secrets
+            # reach a plain debug build at all.
+            if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+              unset ALLBAT_KEYSTORE_BASE64 ALLBAT_SIGNING_CERT_SHA256
+            else
+              unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
+                ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE \
+                ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY
+            fi
             MISSING_LIST="${MISSING_SIGNING_SECRETS[*]:-none}"
             INVALID_LIST="${INVALID_SIGNING_SECRETS[*]:-none}"
-            if [ "$SIGNING_PRESENT" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
-              echo "::warning title=Debug APK (no signing secrets)::No required signing secrets are configured, so a DEBUG APK is being built. It cannot update a release-signed install; configure all 4 required secrets for a release build."
+            if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+              echo "::warning title=Debug APK signed with configured keystore (pin missing)::ALLBAT_SIGNING_CERT_SHA256 is missing/invalid, so this is a DEBUG APK, but signed with the configured keystore: it updates in place over installs signed with the same keystore (data preserved). Add the ALLBAT_SIGNING_CERT_SHA256 secret (SHA-256 fingerprint of that keystore certificate) to enable signed Release builds and in-app updates. Do not change the keystore secrets afterwards or update continuity breaks."
+            elif [ "$SIGNING_PRESENT" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
+              echo "::warning title=Debug APK (no signing secrets)::No required signing secrets are configured, so a DEBUG APK is being built with a random per-runner debug key. It cannot update any previous install; configure all 4 required secrets for a release build."
             else
-              echo "::warning title=Debug APK (incomplete signing secrets)::Partial/invalid signing secrets ($SIGNING_PRESENT of 4 present; missing: $MISSING_LIST; invalid: $INVALID_LIST); building a DEBUG APK instead of failing. It cannot update a release-signed install; complete/fix all 4 required secrets for a release build."
+              echo "::warning title=Debug APK (incomplete signing secrets)::Partial/invalid signing secrets ($SIGNING_PRESENT of 4 present; missing: $MISSING_LIST; invalid: $INVALID_LIST); building a DEBUG APK instead of failing. It cannot update a differently-signed install; complete/fix all 4 required secrets for a release build."
             fi
             echo "Signing mode: debug ($SIGNING_PRESENT of 4 required signing secrets present; missing: $MISSING_LIST; invalid: $INVALID_LIST)"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -639,7 +668,13 @@ jobs:
                 echo "- Missing secrets: \`$MISSING_LIST\`"
                 echo "- Invalid secrets: \`$INVALID_LIST\`"
                 echo "- Required: \`ALLBAT_KEYSTORE_BASE64\`, \`ALLBAT_KEYSTORE_PASSWORD\`, \`ALLBAT_KEY_ALIAS\`, \`ALLBAT_SIGNING_CERT_SHA256\` (\`ALLBAT_KEY_PASSWORD\` is optional)"
-                echo "- A debug-signed APK cannot update a release-signed install (and vice versa); uninstall first if Android refuses the update."
+                if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+                  echo "- This Debug APK **is signed with the configured keystore**, so it installs in place over any install signed with the same keystore, preserving data. Future builds (Debug or Release) keep updating in place as long as the keystore secrets never change."
+                  echo "- Exact remaining action: add the \`ALLBAT_SIGNING_CERT_SHA256\` secret = SHA-256 certificate fingerprint of that keystore (from \`keytool -list -v -keystore <file> -alias <alias>\`, the \`SHA256:\` line; colons/spaces accepted). Then builds become signed Release with in-app updates."
+                  echo "- One-time transition: if the currently installed app was signed with a different key (e.g. an older plain Debug APK), Android will refuse the in-place update once — uninstall that old copy first (its local data is lost), install this APK, and every later build updates in place without uninstalling."
+                else
+                  echo "- This Debug APK uses a random per-runner debug key and cannot update any previous install. Configure the keystore secrets for update continuity."
+                fi
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -652,7 +687,9 @@ jobs:
           ALLBAT_VERSION_NAME="$(grep -A2 'configuredVersionName' app/build.gradle.kts | grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | head -n 1 | tr -d '"')"
           test -n "$ALLBAT_VERSION_NAME"
           export ALLBAT_VERSION_NAME
-          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 100 + (GITHUB_RUN_ATTEMPT > 99 ? 99 : GITHUB_RUN_ATTEMPT)))
+          # Monotonic: run*1000+attempt (old run*100+min(attempt,99)
+          # collided on re-run attempts >= 99). Must match build.gradle.kts.
+          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 1000 + (GITHUB_RUN_ATTEMPT > 999 ? 999 : GITHUB_RUN_ATTEMPT)))
           {
             echo "build_type=$BUILD_TYPE"
             echo "version_name=$ALLBAT_VERSION_NAME"
@@ -670,7 +707,8 @@ jobs:
             echo "::warning title=Debug APK (release signing failed)::Release signing failed in Gradle; retrying as a DEBUG APK instead of producing no APK. It cannot update a release-signed install; fix the signing secrets for a release build."
             rm -f app/keystore/allbat-update.p12
             unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
-              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE
+              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE \
+              ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY
             BUILD_TYPE="debug"
             TASK="assembleDebug"
             OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
@@ -769,9 +807,9 @@ jobs:
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
           if build < (20261220, 39):
-              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.39 (bundled fallback).")
+              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.40 (bundled fallback).")
           else:
-              print(f"APK UI build {build} >= 20261220.39.")
+              print(f"APK UI build {build} >= 20261220.40.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
