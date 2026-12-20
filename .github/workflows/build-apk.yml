@@ -45,6 +45,19 @@ jobs:
             echo "::error::all-bat-android-source.zip is missing or empty."
             exit 1
           }
+          python3 - <<'PYEOF'
+          import stat, sys, zipfile
+          z = zipfile.ZipFile("all-bat-android-source.zip")
+          for info in z.infolist():
+              name = info.filename
+              mode = info.external_attr >> 16
+              if name.startswith("/") or ".." in name.split("/"):
+                  sys.exit(f"unsafe zip entry: {name}")
+              if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+                  sys.exit(f"link/device zip entry refused: {name}")
+              if not name.startswith("all-bat-android/"):
+                  sys.exit(f"unexpected top-level zip entry: {name}")
+          PYEOF
           rm -rf /tmp/allbat-source
           mkdir -p /tmp/allbat-source
           unzip -q -o all-bat-android-source.zip -d /tmp/allbat-source
@@ -217,7 +230,7 @@ jobs:
                   problem = f"index.html is unexpectedly small ({len(index_content)} bytes)"
               elif downloaded_build is None:
                   problem = "Space UI has no parseable allbat-ui-build marker"
-              elif downloaded_build < (20261220, 36):
+              elif downloaded_build < (20261220, 38):
                   problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.37"
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
@@ -381,7 +394,7 @@ jobs:
                   break
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
-          if build < (20261220, 36):
+          if build < (20261220, 38):
               print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.37 (bundled fallback). Sync the final index.html into the ZIP.")
           else:
               print(f"Prepared WebView UI verified: build {build} >= 20261220.37, streaming + voice markers present.")
@@ -636,10 +649,10 @@ jobs:
           # Version identity for the APK and the release manifest: read the
           # coordinated default from build.gradle.kts and pass it explicitly
           # (ALLBAT_VERSION_NAME used to never be set in CI).
-          ALLBAT_VERSION_NAME="$(grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' app/build.gradle.kts | head -n 1 | tr -d '"')"
+          ALLBAT_VERSION_NAME="$(grep -A2 'configuredVersionName' app/build.gradle.kts | grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | head -n 1 | tr -d '"')"
           test -n "$ALLBAT_VERSION_NAME"
           export ALLBAT_VERSION_NAME
-          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 10 + (GITHUB_RUN_ATTEMPT > 9 ? 9 : GITHUB_RUN_ATTEMPT)))
+          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 100 + (GITHUB_RUN_ATTEMPT > 99 ? 99 : GITHUB_RUN_ATTEMPT)))
           {
             echo "build_type=$BUILD_TYPE"
             echo "version_name=$ALLBAT_VERSION_NAME"
@@ -755,7 +768,7 @@ jobs:
                   break
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
-          if build < (20261220, 36):
+          if build < (20261220, 38):
               print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.37 (bundled fallback).")
           else:
               print(f"APK UI build {build} >= 20261220.37.")
