@@ -41,7 +41,14 @@ jobs:
           test -s "$SOURCE_DIR/app/build.gradle.kts"
           test -s "$SOURCE_DIR/scripts/prepare_web_assets.py"
           test -s "$SOURCE_DIR/app/src/main/AndroidManifest.xml"
-          rm -rf app scripts settings.gradle.kts build.gradle.kts gradle.properties gradlew gradle
+          # Remove stale root files from any previous extraction/commit so
+          # they can neither hijack signing (keystore.properties,
+          # local.properties, stray keystores) nor leak into the synced
+          # source artifact. The ZIP copy below restores the real files.
+          rm -rf app scripts settings.gradle.kts build.gradle.kts gradle.properties gradlew gradle \
+            keystore keystore.properties local.properties huggingface-space test all-bat-android \
+            all-bat-android-source-synced.zip apk-build.log .gitignore
+          rm -f README*.md .env .env.* ./*.p12 ./*.jks ./*.keystore ./*.pem ./*.key
           cp -a "$SOURCE_DIR"/. .
           test -s app/build.gradle.kts
           test -s settings.gradle.kts
@@ -200,6 +207,10 @@ jobs:
             echo "::error::ZIP prepare_web_assets.py streaming marker is not coordinated with the current UI."
             exit 1
           }
+          grep -q 'voice-echo-gate-v59' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py voice/barge markers are not coordinated with this workflow. Upload the matching all-bat-android-source.zip together with this workflow."
+            exit 1
+          }
 
           python -m py_compile scripts/prepare_web_assets.py
 
@@ -248,11 +259,14 @@ jobs:
               "node.appenddata(text.slice(old._text.length))",
               "streaming-performance-v1",
               "streaming-plain",
+              "voice-echo-gate-v59",
+              "barge-prefix-buffer-v59",
+              "caption-speaker-v59",
           )
           missing = [marker for marker in required if marker not in content]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          print("Prepared WebView UI verified against the current incremental-streaming implementation.")
+          print("Prepared WebView UI verified against the current streaming + voice echo-gate/barge implementation.")
           PY
 
           python - <<'PY'
@@ -350,6 +364,9 @@ jobs:
             fi
           done
           SIGNING_PRESENT=$((4 - ${#MISSING_SIGNING_SECRETS[@]}))
+          # Alias whitespace is accidental (passwords are never trimmed).
+          ALLBAT_KEY_ALIAS="$(printf '%s' "${ALLBAT_KEY_ALIAS:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          export ALLBAT_KEY_ALIAS
 
           # A present-but-malformed certificate fingerprint can never pass
           # the release gate in build.gradle.kts, so treat it as incomplete
@@ -369,7 +386,7 @@ jobs:
 
           if [ "${#MISSING_SIGNING_SECRETS[@]}" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
             mkdir -p app/keystore
-            if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12 \
+            if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/keystore/allbat-update.p12 \
                 && [ -s app/keystore/allbat-update.p12 ]; then
               export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
               # All 4 secrets are present and well-formed, but they can still
@@ -400,6 +417,35 @@ jobs:
                       && [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
                     INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256(mismatch-with-keystore)")
                     KEYSTORE_OK=0
+                  fi
+                  if [ "$KEYSTORE_OK" -eq 1 ]; then
+                    # -list never recovers the private key, so a wrong
+                    # ALLBAT_KEY_PASSWORD would only fail inside Gradle
+                    # signing. Recover the key into a throwaway keystore
+                    # now; failure means debug fallback, never no APK.
+                    # A blank key password falls back to the store password,
+                    # matching signingValue() in build.gradle.kts.
+                    EFFECTIVE_KEY_PASSWORD="${ALLBAT_KEY_PASSWORD:-}"
+                    if [[ ! "$EFFECTIVE_KEY_PASSWORD" =~ [^[:space:]] ]]; then
+                      EFFECTIVE_KEY_PASSWORD="$ALLBAT_KEYSTORE_PASSWORD"
+                    fi
+                    RECOVERY_DIR="$(mktemp -d)"
+                    if ! keytool -importkeystore -noprompt \
+                        -srckeystore app/keystore/allbat-update.p12 \
+                        -srcstoretype PKCS12 \
+                        -srcstorepass "$ALLBAT_KEYSTORE_PASSWORD" \
+                        -srcalias "$ALLBAT_KEY_ALIAS" \
+                        -srckeypass "$EFFECTIVE_KEY_PASSWORD" \
+                        -destkeystore "$RECOVERY_DIR/recovered.p12" \
+                        -deststoretype PKCS12 \
+                        -deststorepass "allbat-recovery-check" \
+                        -destkeypass "allbat-recovery-check" \
+                        -destalias "$ALLBAT_KEY_ALIAS" >/dev/null 2>&1; then
+                      INVALID_SIGNING_SECRETS+=("ALLBAT_KEY_PASSWORD(private-key-recovery-failed)")
+                      KEYSTORE_OK=0
+                    fi
+                    rm -rf "$RECOVERY_DIR"
+                    unset EFFECTIVE_KEY_PASSWORD RECOVERY_DIR
                   fi
                 else
                   INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64/ALLBAT_KEYSTORE_PASSWORD/ALLBAT_KEY_ALIAS(keystore-could-not-be-opened)")
@@ -463,7 +509,39 @@ jobs:
           echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
           echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
           echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
-          gradle --no-daemon --stacktrace clean "$TASK"
+          set +e
+          gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee apk-build.log
+          GRADLE_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$GRADLE_STATUS" -ne 0 ] && [ "$BUILD_TYPE" = "release" ] \
+              && grep -Eiq 'keystore|signing|signRelease|packageRelease|validateSigning|apksigner|password[^ ]* (was )?incorrect|failed to read key|key alias|ALLBAT_SIGNING' apk-build.log; then
+            # Release signing failed despite validation (e.g. a key password
+            # PKCS12 recovery could not distinguish): never end with no APK.
+            echo "::warning title=Debug APK (release signing failed)::Release signing failed in Gradle; retrying as a DEBUG APK instead of producing no APK. It cannot update a release-signed install; fix the signing secrets for a release build."
+            rm -f app/keystore/allbat-update.p12
+            unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
+              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE
+            BUILD_TYPE="debug"
+            TASK="assembleDebug"
+            OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
+            ARTIFACT_NAME="all-bat-debug-apk"
+            echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
+            echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+            echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo ""
+                echo "## ⚠️ Release signing failed — Debug APK built instead"
+                echo ""
+                echo "Gradle release signing failed, so the build was retried as **Debug** rather than producing no APK."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            set +e
+            gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee -a apk-build.log
+            GRADLE_STATUS=${PIPESTATUS[0]}
+            set -e
+          fi
+          exit "$GRADLE_STATUS"
 
       - name: Verify APK
         shell: bash
@@ -479,6 +557,8 @@ jobs:
           ls -lh "$APK_PATH"
 
       - name: Package synchronized Android and Hugging Face source
+        if: always()
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -488,8 +568,12 @@ jobs:
 
           root = Path(".")
           output = Path("all-bat-android-source-synced.zip")
-          skip_dirs = {".git", ".github", ".gradle", ".idea", "build", "keystore", "huggingface-space"}
-          skip_files = {"all-bat-android-source.zip", output.name}
+          skip_dirs = {".git", ".github", ".gradle", ".idea", "build", "keystore", "huggingface-space", "__pycache__"}
+          skip_files = {
+              "all-bat-android-source.zip", output.name, "apk-build.log",
+              "keystore.properties", "local.properties", ".env",
+              "gemini_keys.py", "feedback_system.py",
+          }
           with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=8) as archive:
               for path in sorted(root.rglob("*")):
                   if not path.is_file():
@@ -499,7 +583,9 @@ jobs:
                       continue
                   if relative.parts[:2] == ("app", "build") or path.name in skip_files:
                       continue
-                  if path.suffix.lower() in {".p12", ".jks", ".keystore"} or path.name == "keystore.properties":
+                  if path.suffix.lower() in {".p12", ".jks", ".keystore", ".pem", ".key"}:
+                      continue
+                  if path.name.startswith(".env"):
                       continue
                   archive.write(path, (Path("all-bat-android") / relative).as_posix())
           if not output.is_file() or output.stat().st_size == 0:
@@ -509,17 +595,28 @@ jobs:
           unzip -t all-bat-android-source-synced.zip
 
       - name: Upload APK artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.APK_ARTIFACT_NAME || 'all-bat-debug-apk' }}
           path: ${{ env.BUILT_APK_PATH }}
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Upload synchronized source artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: all-bat-android-source-synced
           path: all-bat-android-source-synced.zip
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload build log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-bat-apk-build-log
+          path: apk-build.log
+          if-no-files-found: warn
+          retention-days: 14
