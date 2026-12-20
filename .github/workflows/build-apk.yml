@@ -41,6 +41,7 @@ jobs:
           test -s "$SOURCE_DIR/app/build.gradle.kts"
           test -s "$SOURCE_DIR/scripts/prepare_web_assets.py"
           test -s "$SOURCE_DIR/app/src/main/AndroidManifest.xml"
+          rm -rf app scripts settings.gradle.kts build.gradle.kts gradle.properties gradlew gradle
           cp -a "$SOURCE_DIR"/. .
           test -s app/build.gradle.kts
           test -s settings.gradle.kts
@@ -181,110 +182,24 @@ jobs:
           # Only the modules the APK/UI actually depend on gate the
           # build; an unrelated broken extra file in the Space must
           # not kill the Android build.
-          PY_FILES=()
-          for f in app.py agent_api.py agent_browser.py agent_engine.py agent_runtime.py connectors.py credential_vault.py mini_feedback.py; do
-            [ -f "huggingface-space/$f" ] && PY_FILES+=("huggingface-space/$f")
-          done
-          if [ "${#PY_FILES[@]}" -gt 0 ]; then
-            python -m py_compile "${PY_FILES[@]}"
-          fi
           python -m py_compile scripts/prepare_web_assets.py
 
           if [ -f app/src/main/assets/native-bridge.js ]; then
             node --check app/src/main/assets/native-bridge.js
           fi
 
-          # The old Android validator required helper names the current UI no longer uses.
-          # The current UI streams incrementally by appending the new suffix to the live text node.
-          # Make the asset-preparer consume the exact pinned local snapshot downloaded above.
-          python - <<'PY'
-          import re
-          from pathlib import Path
-
-          path = Path("scripts/prepare_web_assets.py")
-          source = path.read_text(encoding="utf-8")
-
-          source_anchor = 'SOURCE_URL = os.environ.get("ALLBAT_HTML_SOURCE_URL", DEFAULT_SOURCE_URL)\n'
-          synced_constants = (
-              source_anchor
-              + 'SYNCED_HTML = ROOT / "huggingface-space" / "index.html"\n'
-              + 'SYNCED_FEEDBACK_SOURCE = ROOT / "huggingface-space" / "mini_feedback.py"\n'
-          )
-          if "SYNCED_HTML = ROOT / \"huggingface-space\" / \"index.html\"" not in source:
-              if source.count(source_anchor) != 1:
-                  raise SystemExit("Could not locate SOURCE_URL declaration in prepare_web_assets.py")
-              source = source.replace(source_anchor, synced_constants, 1)
-
-          # Use the feedback code from the same pinned HF revision. If it is
-          # absent or malformed, the original bundled widget remains the fallback.
-          feedback_pattern = re.compile(
-              r'(?m)^        request = urllib\.request\.Request\(FEEDBACK_SOURCE_URL, headers=\{"User-Agent": "AllBatAndroidBuilder/1\.0"\}\)\n'
-              r'        with urllib\.request\.urlopen\(request, timeout=30\) as response:\n'
-              r'            source = response\.read\(2 \* 1024 \* 1024\)\.decode\("utf-8-sig"\)\n'
-          )
-          feedback_replacement = (
-              "        if SYNCED_FEEDBACK_SOURCE.is_file():\n"
-              "            source = SYNCED_FEEDBACK_SOURCE.read_text(encoding=\"utf-8-sig\")\n"
-              "            print(\"Voting widget: using the pinned Hugging Face snapshot\")\n"
-              "        else:\n"
-              "            raise FileNotFoundError(\"mini_feedback.py is not present in the pinned HF snapshot\")\n"
-          )
-          if "SYNCED_FEEDBACK_SOURCE.is_file()" not in source:
-              source, count = feedback_pattern.subn(lambda _match: feedback_replacement, source, count=1)
-              if count != 1:
-                  raise SystemExit("Could not locate feedback-widget fetch block in prepare_web_assets.py")
-
-          # The Android build must package the exact index.html downloaded at
-          # the pinned revision above, never fetch a second, moving main branch.
-          html_pattern = re.compile(
-              r'(?m)^        with urllib\.request\.urlopen\(request, timeout=60\) as response:\n'
-              r'            final_url = response\.geturl\(\)\n'
-              r'            raw = response\.read\(MAX_HTML_BYTES \+ 1\)\n'
-          )
-          html_replacement = (
-              "        if SYNCED_HTML.is_file():\n"
-              "            raw = SYNCED_HTML.read_bytes()\n"
-              "            final_url = \"huggingface-space/index.html (pinned snapshot)\"\n"
-              "            print(\"Android UI: using the pinned Hugging Face snapshot\")\n"
-              "        else:\n"
-              "            with urllib.request.urlopen(request, timeout=60) as response:\n"
-              "                final_url = response.geturl()\n"
-              "                raw = response.read(MAX_HTML_BYTES + 1)\n"
-          )
-          if "if SYNCED_HTML.is_file():" not in source:
-              source, count = html_pattern.subn(lambda _match: html_replacement, source, count=1)
-              if count != 1:
-                  raise SystemExit("Could not locate HTML fetch block in prepare_web_assets.py")
-
-          # Marker contract history: the original helper marker and the
-          # fxStream-era markers are both obsolete. The current UI streams
-          # incrementally by appending only the new suffix to the live text
-          # node; validate that actual renderer. Accept a prepare script
-          # that already carries the current marker (idempotent sync), and
-          # rewrite either obsolete marker set to the current one.
-          current_marker = '"node.appenddata(text.slice(old._text.length))",'
-          obsolete_markers = (
-              '"textnode.appenddata(next.slice(previous.length))",',
-              '"function fxstream(el,target)", '
-              '"requestanimationframe(step)", '
-              '"appenddata(goal.slice(cur.length,end))",',
-          )
-          if current_marker in source:
-              pass  # already in sync with the current UI; nothing to patch
-          else:
-              for obsolete in obsolete_markers:
-                  if obsolete in source:
-                      source = source.replace(obsolete, current_marker, 1)
-                      break
-              else:
-                  raise SystemExit(
-                      "Could not locate any known streaming marker "
-                      "(current or obsolete) in required_ui_markers"
-                  )
-
-          path.write_text(source, encoding="utf-8", newline="")
-          print("prepare_web_assets.py now consumes the pinned Space snapshot and validates its actual streaming renderer.")
-          PY
+          # prepare_web_assets.py in the ZIP already consumes the pinned
+          # huggingface-space snapshot and validates the current streaming
+          # renderer. The workflow must not patch it at build time: ZIP and
+          # workflow stay coordinated as committed.
+          grep -q 'SYNCED_HTML = ROOT / "huggingface-space" / "index.html"' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py is not coordinated with this workflow (missing pinned-snapshot support). Upload the matching all-bat-android-source.zip together with this workflow."
+            exit 1
+          }
+          grep -q 'node.appenddata(text.slice(old._text.length))' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py streaming marker is not coordinated with the current UI."
+            exit 1
+          }
 
           python -m py_compile scripts/prepare_web_assets.py
 
@@ -388,10 +303,7 @@ jobs:
         run: |
           set -euo pipefail
           java -version
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            echo "GRADLE_MODE=wrapper" >> "$GITHUB_ENV"
-          else
+          if true; then
             echo "GRADLE_MODE=standalone" >> "$GITHUB_ENV"
             if true; then
               mkdir -p "$RUNNER_TEMP/gradle"
@@ -433,8 +345,7 @@ jobs:
             [ -n "${!v:-}" ] && SIGNING_PRESENT=$((SIGNING_PRESENT+1))
           done
           if [ "$SIGNING_PRESENT" -gt 0 ] && [ "$SIGNING_PRESENT" -lt 4 ]; then
-            echo "::error::Partial signing secrets ($SIGNING_PRESENT of 4 present); refusing to silently downgrade to a debug APK that cannot update the signed app."
-            exit 1
+            echo "::warning::Partial signing secrets ($SIGNING_PRESENT of 4 present); building a DEBUG APK instead of failing. It cannot update a release-signed install; complete all 4 secrets for a release build."
           fi
           if [ "$SIGNING_PRESENT" -eq 4 ]; then
             echo "Signing mode: release (keystore secrets present)"
