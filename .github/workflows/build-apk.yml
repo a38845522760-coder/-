@@ -310,7 +310,7 @@ jobs:
               "voice-echo-gate-v59",
               "barge-prefix-buffer-v59",
               "caption-speaker-v59",
-              "20261220.15",
+              "20261220.16",
           )
           missing = [marker for marker in required if marker not in content]
           if missing:
@@ -648,7 +648,7 @@ jobs:
               "voice-echo-gate-v59",
               "barge-prefix-buffer-v59",
               "caption-speaker-v59",
-              "20261220.15",
+              "20261220.16",
               "__allbatnativebridgeinstalled",
           )
           missing = [marker for marker in required_markers if marker not in index]
