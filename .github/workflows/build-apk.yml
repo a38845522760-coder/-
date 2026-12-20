@@ -188,8 +188,8 @@ jobs:
             node --check app/src/main/assets/native-bridge.js
           fi
 
-          # The old Android validator required a helper name that the current UI no longer uses.
-          # The current UI streams incrementally through fxStream + requestAnimationFrame + appendData.
+          # The old Android validator required helper names the current UI no longer uses.
+          # The current UI streams incrementally by appending the new suffix to the live text node.
           # Make the asset-preparer consume the exact pinned local snapshot downloaded above.
           python - <<'PY'
           import re
@@ -250,18 +250,31 @@ jobs:
               if count != 1:
                   raise SystemExit("Could not locate HTML fetch block in prepare_web_assets.py")
 
-          # The former marker described a removed helper. Verify the actual
-          # current incremental renderer instead of inserting a fake no-op.
-          obsolete = '"textnode.appenddata(next.slice(previous.length))",'
-          current_contract = (
+          # Marker contract history: the original helper marker and the
+          # fxStream-era markers are both obsolete. The current UI streams
+          # incrementally by appending only the new suffix to the live text
+          # node; validate that actual renderer. Accept a prepare script
+          # that already carries the current marker (idempotent sync), and
+          # rewrite either obsolete marker set to the current one.
+          current_marker = '"node.appenddata(text.slice(old._text.length))",'
+          obsolete_markers = (
+              '"textnode.appenddata(next.slice(previous.length))",',
               '"function fxstream(el,target)", '
               '"requestanimationframe(step)", '
-              '"appenddata(goal.slice(cur.length,end))",'
+              '"appenddata(goal.slice(cur.length,end))",',
           )
-          if obsolete in source:
-              source = source.replace(obsolete, current_contract, 1)
-          elif '"function fxstream(el,target)"' not in source:
-              raise SystemExit("Could not locate obsolete streaming marker in required_ui_markers")
+          if current_marker in source:
+              pass  # already in sync with the current UI; nothing to patch
+          else:
+              for obsolete in obsolete_markers:
+                  if obsolete in source:
+                      source = source.replace(obsolete, current_marker, 1)
+                      break
+              else:
+                  raise SystemExit(
+                      "Could not locate any known streaming marker "
+                      "(current or obsolete) in required_ui_markers"
+                  )
 
           path.write_text(source, encoding="utf-8", newline="")
           print("prepare_web_assets.py now consumes the pinned Space snapshot and validates its actual streaming renderer.")
@@ -311,9 +324,7 @@ jobs:
           from pathlib import Path
           content = Path("app/src/main/assets/index.html").read_text(encoding="utf-8").lower()
           required = (
-              "function fxstream(el,target)",
-              "requestanimationframe(step)",
-              "appenddata(goal.slice(cur.length,end))",
+              "node.appenddata(text.slice(old._text.length))",
               "streaming-performance-v1",
               "streaming-plain",
           )
