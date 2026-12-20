@@ -338,26 +338,97 @@ jobs:
           ALLBAT_SIGNING_CERT_SHA256: ${{ secrets.ALLBAT_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          # Exactly four secrets are required for a release build.
+          # ALLBAT_KEY_PASSWORD is optional: build.gradle.kts falls back to
+          # the keystore password when it is not set.
+          REQUIRED_SIGNING_SECRETS=(
+            ALLBAT_KEYSTORE_BASE64
+            ALLBAT_KEYSTORE_PASSWORD
+            ALLBAT_KEY_ALIAS
+            ALLBAT_SIGNING_CERT_SHA256
+          )
+          MISSING_SIGNING_SECRETS=()
+          INVALID_SIGNING_SECRETS=()
+          for v in "${REQUIRED_SIGNING_SECRETS[@]}"; do
+            # Blank or whitespace-only secrets count as missing.
+            if [[ ! "${!v:-}" =~ [^[:space:]] ]]; then
+              MISSING_SIGNING_SECRETS+=("$v")
+            fi
+          done
+          SIGNING_PRESENT=$((4 - ${#MISSING_SIGNING_SECRETS[@]}))
+
+          # A present-but-malformed certificate fingerprint can never pass
+          # the release gate in build.gradle.kts, so treat it as incomplete
+          # signing instead of failing the whole build. Colons and spaces
+          # are accepted, matching the normalization in build.gradle.kts.
+          if [[ "${ALLBAT_SIGNING_CERT_SHA256:-}" =~ [^[:space:]] ]]; then
+            NORMALIZED_CERT_SHA256="$(printf '%s' "$ALLBAT_SIGNING_CERT_SHA256" | tr -d ':[:space:]')"
+            if [[ ! "$NORMALIZED_CERT_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256")
+            fi
+          fi
+
+          BUILD_TYPE="debug"
           TASK="assembleDebug"
           OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
-          SIGNING_PRESENT=0
-          for v in ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS ALLBAT_SIGNING_CERT_SHA256; do
-            [ -n "${!v:-}" ] && SIGNING_PRESENT=$((SIGNING_PRESENT+1))
-          done
-          if [ "$SIGNING_PRESENT" -gt 0 ] && [ "$SIGNING_PRESENT" -lt 4 ]; then
-            echo "::warning::Partial signing secrets ($SIGNING_PRESENT of 4 present); building a DEBUG APK instead of failing. It cannot update a release-signed install; complete all 4 secrets for a release build."
-          fi
-          if [ "$SIGNING_PRESENT" -eq 4 ]; then
-            echo "Signing mode: release (keystore secrets present)"
+          ARTIFACT_NAME="all-bat-debug-apk"
+
+          if [ "${#MISSING_SIGNING_SECRETS[@]}" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
             mkdir -p app/keystore
-            echo "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12
-            export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
-            TASK="assembleRelease"
-            OUT_APK="app/build/outputs/apk/release/app-release.apk"
+            if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12 \
+                && [ -s app/keystore/allbat-update.p12 ]; then
+              export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
+              BUILD_TYPE="release"
+              TASK="assembleRelease"
+              OUT_APK="app/build/outputs/apk/release/app-release.apk"
+              ARTIFACT_NAME="all-bat-release-apk"
+            else
+              INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64")
+              rm -f app/keystore/allbat-update.p12
+            fi
+          fi
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            echo "Signing mode: release (all 4 required signing secrets present and well-formed)"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## APK build type: Release"
+                echo ""
+                echo "All 4 required signing secrets are present, so a signed **Release** APK was built."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
-            echo "Signing mode: debug (no keystore secrets)"
+            # Never hand signing secrets to a debug build. In particular the
+            # release certificate pin must not be embedded in a debug-signed
+            # APK: AppSignatureVerifier would reject its own debug signature
+            # and the app would refuse to open. build.gradle.kts also clears
+            # the pin for the debug build type as a second line of defense.
+            unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
+              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE
+            MISSING_LIST="${MISSING_SIGNING_SECRETS[*]:-none}"
+            INVALID_LIST="${INVALID_SIGNING_SECRETS[*]:-none}"
+            if [ "$SIGNING_PRESENT" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
+              echo "::warning title=Debug APK (no signing secrets)::No required signing secrets are configured, so a DEBUG APK is being built. It cannot update a release-signed install; configure all 4 required secrets for a release build."
+            else
+              echo "::warning title=Debug APK (incomplete signing secrets)::Partial/invalid signing secrets ($SIGNING_PRESENT of 4 present; missing: $MISSING_LIST; invalid: $INVALID_LIST); building a DEBUG APK instead of failing. It cannot update a release-signed install; complete/fix all 4 required secrets for a release build."
+            fi
+            echo "Signing mode: debug ($SIGNING_PRESENT of 4 required signing secrets present; missing: $MISSING_LIST; invalid: $INVALID_LIST)"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## ⚠️ APK build type: Debug (incomplete signing)"
+                echo ""
+                echo "Only $SIGNING_PRESENT of the 4 required signing secrets are present, so a **Debug** APK was built instead of failing."
+                echo ""
+                echo "- Missing secrets: \`$MISSING_LIST\`"
+                echo "- Invalid secrets: \`$INVALID_LIST\`"
+                echo "- Required: \`ALLBAT_KEYSTORE_BASE64\`, \`ALLBAT_KEYSTORE_PASSWORD\`, \`ALLBAT_KEY_ALIAS\`, \`ALLBAT_SIGNING_CERT_SHA256\` (\`ALLBAT_KEY_PASSWORD\` is optional)"
+                echo "- A debug-signed APK cannot update a release-signed install (and vice versa); uninstall first if Android refuses the update."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
+          echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
           if [ "$GRADLE_MODE" = "wrapper" ]; then
             ./gradlew --no-daemon --stacktrace clean "$TASK"
           else
@@ -374,6 +445,7 @@ jobs:
             find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
             exit 1
           fi
+          echo "APK build type: ${APK_BUILD_TYPE:-debug}"
           ls -lh "$APK_PATH"
 
       - name: Package synchronized Android and Hugging Face source
@@ -409,7 +481,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: all-bat-debug-apk
+          name: ${{ env.APK_ARTIFACT_NAME || 'all-bat-debug-apk' }}
           path: ${{ env.BUILT_APK_PATH }}
           if-no-files-found: error
           retention-days: 14
