@@ -21,6 +21,13 @@ jobs:
     name: Sync Hugging Face source and build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Defaults so the always() verify/upload steps still have a sane path
+    # and artifact name when an early step fails before the build step
+    # writes the real values to GITHUB_ENV.
+    env:
+      BUILT_APK_PATH: app/build/outputs/apk/debug/app-debug.apk
+      APK_BUILD_TYPE: debug
+      APK_ARTIFACT_NAME: all-bat-debug-apk
 
     steps:
       - name: Checkout repository
@@ -36,11 +43,45 @@ jobs:
           }
           rm -rf /tmp/allbat-source
           mkdir -p /tmp/allbat-source
-          unzip -q all-bat-android-source.zip -d /tmp/allbat-source
+          unzip -q -o all-bat-android-source.zip -d /tmp/allbat-source
           SOURCE_DIR="/tmp/allbat-source/all-bat-android"
+          if [ ! -d "$SOURCE_DIR" ]; then
+            echo "::error::all-bat-android-source.zip must contain a top-level all-bat-android/ directory."
+            find /tmp/allbat-source -maxdepth 2 -print | head -n 50
+            exit 1
+          fi
           test -s "$SOURCE_DIR/app/build.gradle.kts"
           test -s "$SOURCE_DIR/scripts/prepare_web_assets.py"
           test -s "$SOURCE_DIR/app/src/main/AndroidManifest.xml"
+          # The Android ZIP must never carry bot code or secrets, and a
+          # symlinked entry could make later steps read/package files
+          # outside the source tree. Refuse both instead of building on.
+          if [ -n "$(find "$SOURCE_DIR" -type l -print -quit)" ]; then
+            echo "::error::all-bat-android-source.zip contains a symlink; refusing to build from it."
+            find "$SOURCE_DIR" -type l -print | head -n 20
+            exit 1
+          fi
+          FORBIDDEN_IN_ZIP="$(find "$SOURCE_DIR" -type f \( \
+            -name 'gemini_keys.py' -o -name 'feedback_system.py' -o \
+            -name 'keystore.properties' -o -name 'local.properties' -o \
+            -name '.env' -o -name '.env.*' -o -name '*.p12' -o -name '*.jks' -o \
+            -name '*.keystore' -o -name '*.pem' -o -name '*.key' \) -print)"
+          if [ -f "$SOURCE_DIR/app.py" ]; then
+            FORBIDDEN_IN_ZIP="${FORBIDDEN_IN_ZIP}
+          $SOURCE_DIR/app.py"
+          fi
+          if [ -n "$FORBIDDEN_IN_ZIP" ]; then
+            echo "::error::all-bat-android-source.zip contains bot/secret files that must not be in the Android source:"
+            echo "$FORBIDDEN_IN_ZIP"
+            exit 1
+          fi
+          # Record exactly which files came from the ZIP (NUL-separated).
+          # The synchronized-source artifact is packaged from this allowlist
+          # only, so stray repository files, bot files or secrets at the
+          # repo root can never leak into it.
+          (cd "$SOURCE_DIR" && find . -type f -printf '%P\0' | sort -z) \
+            > /tmp/allbat-source-files.bin
+          test -s /tmp/allbat-source-files.bin
           # Remove stale root files from any previous extraction/commit so
           # they can neither hijack signing (keystore.properties,
           # local.properties, stray keystores) nor leak into the synced
@@ -60,8 +101,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Resolve one immutable Space revision, then download every file from that revision.
-      - name: Download latest Hugging Face Space snapshot
+      # Resolve one immutable Space revision, then download only the two
+      # files the Android build actually consumes from that revision:
+      # index.html (the UI) and mini_feedback.py (the voting widget).
+      # Downloading the whole Space would pull bot code and the user's
+      # private Space files onto the runner for nothing, and any large or
+      # extra Space file could kill the APK build.
+      - name: Download pinned Hugging Face UI snapshot
         id: hf-sync
         shell: bash
         run: |
@@ -70,19 +116,21 @@ jobs:
           import hashlib
           import json
           import os
+          import re
+          import shutil
           import time
-          import urllib.parse
+          import urllib.error
           import urllib.request
-          from pathlib import Path, PurePosixPath
+          from pathlib import Path
 
           SPACE_ID = "Mohamad1039/Bot.gemini"
           API_ROOT = f"https://huggingface.co/api/spaces/{SPACE_ID}"
           DEST = Path("huggingface-space")
-          MAX_FILE_BYTES = 50 * 1024 * 1024
-          MAX_TOTAL_BYTES = 200 * 1024 * 1024
-          MAX_FILES = 1000
+          BUNDLED_INDEX = Path("app/src/main/assets/index.html")
+          MAX_INDEX_BYTES = 5 * 1024 * 1024
+          MAX_FEEDBACK_BYTES = 2 * 1024 * 1024
 
-          def get(url: str, attempts: int = 4):
+          def get(url: str, max_bytes: int, attempts: int = 4) -> bytes:
               last = None
               for attempt in range(attempts):
                   request = urllib.request.Request(
@@ -95,91 +143,91 @@ jobs:
                   )
                   try:
                       with urllib.request.urlopen(request, timeout=90) as response:
-                          return response.read()
+                          content = response.read(max_bytes + 1)
+                      if len(content) > max_bytes:
+                          raise RuntimeError(f"Response exceeds the {max_bytes}-byte limit: {url}")
+                      return content
                   except Exception as exc:
                       last = exc
+                      # A 404 will not fix itself on retry.
+                      if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                          break
                       if attempt + 1 < attempts:
                           time.sleep(2 ** attempt)
-              raise RuntimeError(f"Request failed after retries: {url}: {last}")
+              raise RuntimeError(f"Request failed: {url}: {last}")
 
-          info = json.loads(get(f"{API_ROOT}?_={int(time.time())}").decode("utf-8"))
-          revision = str(info.get("sha") or "").strip()
-          if not revision:
-              raise SystemExit("Hugging Face API did not return the Space commit SHA.")
-
-          tree_url = f"{API_ROOT}/tree/{revision}?recursive=true&expand=false&limit={MAX_FILES}"
-          tree = json.loads(get(tree_url).decode("utf-8"))
-          if not isinstance(tree, list) or not tree:
-              raise SystemExit("Hugging Face Space tree is empty or has an unexpected format.")
-          if len(tree) >= MAX_FILES:
-              raise SystemExit(f"Space has at least {MAX_FILES} entries; refusing a possibly incomplete snapshot.")
-
-          files = [entry for entry in tree if entry.get("type") == "file" and entry.get("path")]
-          if not files:
-              raise SystemExit("No files were found in the Hugging Face Space tree.")
-
-          import shutil
           if DEST.exists():
               shutil.rmtree(DEST)
           DEST.mkdir(parents=True, exist_ok=True)
 
           downloaded = []
-          total_bytes = 0
-          for entry in sorted(files, key=lambda item: item["path"]):
-              remote_path = str(entry["path"])
-              relative = PurePosixPath(remote_path)
-              if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-                  raise SystemExit(f"Unsafe path returned by Hugging Face: {remote_path!r}")
+          revision = ""
+          ui_source = "huggingface"
+          try:
+              info = json.loads(get(f"{API_ROOT}?_={int(time.time())}", 1024 * 1024).decode("utf-8"))
+              revision = str(info.get("sha") or "").strip()
+              if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+                  raise RuntimeError(f"Hugging Face API returned an unexpected Space revision: {revision!r}")
+              index_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/index.html?download=true"
+              index_content = get(index_url, MAX_INDEX_BYTES)
+          except Exception as exc:
+              # Hugging Face being unreachable must not mean "no APK": the
+              # ZIP bundles the coordinated UI (the marker checks below
+              # still gate it). Say so loudly instead of failing silently
+              # or shipping a stale UI without a trace.
+              print(f"::warning title=Bundled UI fallback::Could not download the Space UI ({exc}); building with the index.html bundled in all-bat-android-source.zip instead. Re-run the workflow to pick up the latest Space UI.")
+              if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
+                  raise SystemExit("Space UI download failed and the ZIP has no bundled index.html to fall back to.")
+              index_content = BUNDLED_INDEX.read_bytes()
+              revision = ""
+              ui_source = "bundled-fallback"
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as out:
+                      out.write("## \u26a0\ufe0f Bundled UI fallback\n\n")
+                      out.write("The Hugging Face Space UI could not be downloaded, so the APK was built with the `index.html` bundled in `all-bat-android-source.zip`. Re-run the workflow to sync the latest Space UI.\n")
 
-              expected_size = int(entry.get("size") or 0)
-              if expected_size > MAX_FILE_BYTES:
-                  raise SystemExit(f"Space file is too large: {remote_path} ({expected_size} bytes)")
-              if total_bytes + expected_size > MAX_TOTAL_BYTES:
-                  raise SystemExit("Hugging Face snapshot exceeds the 200 MiB safety limit.")
+          if len(index_content) < 500_000:
+              raise SystemExit(f"index.html is unexpectedly small ({len(index_content)} bytes); refusing an incomplete UI snapshot.")
+          (DEST / "index.html").write_bytes(index_content)
+          downloaded.append({
+              "path": "index.html",
+              "size": len(index_content),
+              "sha256": hashlib.sha256(index_content).hexdigest(),
+          })
+          print(f"UI source: {ui_source} index.html ({len(index_content)} bytes)")
 
-              encoded_path = urllib.parse.quote(remote_path, safe="/")
-              file_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/{encoded_path}?download=true"
-              content = get(file_url)
-              if expected_size and len(content) != expected_size:
-                  raise SystemExit(
-                      f"Incomplete download for {remote_path}: expected {expected_size} bytes, "
-                      f"received {len(content)} bytes."
-                  )
-
-              target = DEST.joinpath(*relative.parts)
-              target.parent.mkdir(parents=True, exist_ok=True)
-              target.write_bytes(content)
-              total_bytes += len(content)
-              downloaded.append({
-                  "path": remote_path,
-                  "size": len(content),
-                  "sha256": hashlib.sha256(content).hexdigest(),
-              })
-              print(f"Synced {remote_path} ({len(content)} bytes)")
-
-          required = ("app.py", "index.html", "requirements.txt")
-          missing = [name for name in required if not (DEST / name).is_file()]
-          if missing:
-              raise SystemExit("Required Space files are missing: " + ", ".join(missing))
-          if (DEST / "app.py").stat().st_size < 1_000_000:
-              raise SystemExit("Downloaded app.py is unexpectedly small; refusing an incomplete source snapshot.")
-          if (DEST / "index.html").stat().st_size < 500_000:
-              raise SystemExit("Downloaded index.html is unexpectedly small; refusing an incomplete UI snapshot.")
+          # The voting widget is optional: prepare_web_assets.py falls back
+          # to the bundled fb-widget.js when mini_feedback.py is absent.
+          if revision:
+              feedback_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/mini_feedback.py?download=true"
+              try:
+                  feedback_content = get(feedback_url, MAX_FEEDBACK_BYTES)
+                  (DEST / "mini_feedback.py").write_bytes(feedback_content)
+                  downloaded.append({
+                      "path": "mini_feedback.py",
+                      "size": len(feedback_content),
+                      "sha256": hashlib.sha256(feedback_content).hexdigest(),
+                  })
+                  print(f"Synced mini_feedback.py ({len(feedback_content)} bytes)")
+              except Exception as exc:
+                  print(f"mini_feedback.py unavailable ({exc}); the bundled voting widget will be used.")
 
           manifest = {
               "space_id": SPACE_ID,
-              "revision": revision,
+              "revision": revision or None,
+              "ui_source": ui_source,
               "file_count": len(downloaded),
-              "total_bytes": total_bytes,
               "files": downloaded,
           }
           (DEST / ".hf-sync-manifest.json").write_text(
               json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"revision={revision}\n")
+              output.write(f"revision={revision or 'bundled-fallback'}\n")
               output.write(f"file_count={len(downloaded)}\n")
-          print(f"Synchronized {SPACE_ID}@{revision}: {len(downloaded)} files, {total_bytes} bytes.")
+              output.write(f"ui_source={ui_source}\n")
+          print(f"Synchronized {SPACE_ID}@{revision or 'bundled-fallback'}: {len(downloaded)} file(s).")
           PY
 
       - name: Validate and prepare the synchronized Web UI
@@ -324,7 +372,12 @@ jobs:
           curl --fail --location --retry 3 \
             https://services.gradle.org/distributions/gradle-8.9-bin.zip \
             --output "$RUNNER_TEMP/gradle/gradle.zip"
-          unzip -q "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          # Official SHA-256 for gradle-8.9-bin.zip (gradle.org/release-checksums):
+          # never execute a corrupted or substituted Gradle distribution,
+          # especially in the step that later handles signing secrets.
+          echo "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  $RUNNER_TEMP/gradle/gradle.zip" \
+            | sha256sum --check -
+          unzip -q -o "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
           echo "$RUNNER_TEMP/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
 
       - name: Validate Android project
@@ -555,42 +608,109 @@ jobs:
           fi
           echo "APK build type: ${APK_BUILD_TYPE:-debug}"
           ls -lh "$APK_PATH"
+          # Existence is not verification: the APK must be a valid signed
+          # package containing the prepared UI, the native bridge and code.
+          APKSIGNER=""
+          for candidate in \
+            "${ANDROID_HOME:-}/build-tools/35.0.0/apksigner" \
+            "${ANDROID_SDK_ROOT:-}/build-tools/35.0.0/apksigner"; do
+            if [ -x "$candidate" ]; then APKSIGNER="$candidate"; break; fi
+          done
+          if [ -z "$APKSIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found; cannot verify the APK signature."
+            exit 1
+          fi
+          # No --print-certs: the release certificate fingerprint is a
+          # configured secret value and must not be echoed into the log.
+          "$APKSIGNER" verify "$APK_PATH"
+          echo "APK signature verified with apksigner."
+          APK_PATH="$APK_PATH" python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
 
-      - name: Package synchronized Android and Hugging Face source
+          apk = Path(os.environ["APK_PATH"])
+          with ZipFile(apk) as archive:
+              names = set(archive.namelist())
+              for required in ("AndroidManifest.xml", "assets/index.html", "assets/native-bridge.js"):
+                  if required not in names:
+                      raise SystemExit(f"APK is missing {required}")
+              if not any(name.startswith("classes") and name.endswith(".dex") for name in names):
+                  raise SystemExit("APK contains no classes*.dex")
+              index = archive.read("assets/index.html").decode("utf-8", errors="replace").lower()
+          required_markers = (
+              "node.appenddata(text.slice(old._text.length))",
+              "streaming-performance-v1",
+              "voice-echo-gate-v59",
+              "barge-prefix-buffer-v59",
+              "caption-speaker-v59",
+              "__allbatnativebridgeinstalled",
+          )
+          missing = [marker for marker in required_markers if marker not in index]
+          if missing:
+              raise SystemExit("APK assets/index.html is missing prepared-UI markers: " + ", ".join(missing))
+          print("APK contents verified: manifest, dex, prepared UI with native bridge.")
+          PY
+
+      - name: Package synchronized Android source
         if: always()
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
           from zipfile import ZIP_DEFLATED, ZipFile
 
-          root = Path(".")
-          output = Path("all-bat-android-source-synced.zip")
-          skip_dirs = {".git", ".github", ".gradle", ".idea", "build", "keystore", "huggingface-space", "__pycache__"}
-          skip_files = {
-              "all-bat-android-source.zip", output.name, "apk-build.log",
-              "keystore.properties", "local.properties", ".env",
-              "gemini_keys.py", "feedback_system.py",
+          # Package exactly the files that came out of
+          # all-bat-android-source.zip (allowlist recorded at extraction),
+          # with app/src/main/assets/index.html replaced by the prepared
+          # synchronized UI. Walking the whole workspace instead could leak
+          # stray repository files, bot code or secrets into this artifact.
+          allowlist_file = Path("/tmp/allbat-source-files.bin")
+          if not allowlist_file.is_file():
+              raise SystemExit("Source allowlist is missing; extraction did not complete.")
+          relatives = [
+              item.decode("utf-8")
+              for item in allowlist_file.read_bytes().split(b"\0")
+              if item
+          ]
+          if not relatives:
+              raise SystemExit("Source allowlist is empty.")
+
+          forbidden_names = {
+              "gemini_keys.py", "feedback_system.py", "keystore.properties",
+              "local.properties", ".env",
           }
+          forbidden_suffixes = {".p12", ".jks", ".keystore", ".pem", ".key"}
+          output = Path("all-bat-android-source-synced.zip")
+          written = 0
           with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=8) as archive:
-              for path in sorted(root.rglob("*")):
-                  if not path.is_file():
+              for relative in relatives:
+                  pure = PurePosixPath(relative)
+                  if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+                      raise SystemExit(f"Unsafe path in source allowlist: {relative!r}")
+                  if pure.name in forbidden_names or pure.name.startswith(".env") \
+                      or pure.suffix.lower() in forbidden_suffixes \
+                      or relative == "app.py":
+                      print(f"Skipping forbidden file: {relative}")
                       continue
-                  relative = path.relative_to(root)
-                  if any(part in skip_dirs for part in relative.parts):
-                      continue
-                  if relative.parts[:2] == ("app", "build") or path.name in skip_files:
-                      continue
-                  if path.suffix.lower() in {".p12", ".jks", ".keystore", ".pem", ".key"}:
-                      continue
-                  if path.name.startswith(".env"):
+                  path = Path(*pure.parts)
+                  if path.is_symlink() or not path.is_file():
+                      print(f"Skipping missing/non-regular file: {relative}")
                       continue
                   archive.write(path, (Path("all-bat-android") / relative).as_posix())
-          if not output.is_file() or output.stat().st_size == 0:
+                  written += 1
+          if written == 0 or not output.is_file() or output.stat().st_size == 0:
               raise SystemExit("Synchronized source ZIP was not created.")
-          print(f"Created {output} ({output.stat().st_size} bytes)")
+          with ZipFile(output) as archive:
+              names = set(archive.namelist())
+          if "all-bat-android/app/src/main/assets/index.html" not in names:
+              raise SystemExit("Synchronized source ZIP is missing the prepared index.html.")
+          print(f"Created {output} ({output.stat().st_size} bytes, {written} files from the ZIP allowlist)")
           PY
           unzip -t all-bat-android-source-synced.zip
 
