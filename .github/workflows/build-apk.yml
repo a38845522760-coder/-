@@ -218,7 +218,7 @@ jobs:
               elif downloaded_build is None:
                   problem = "Space UI has no parseable allbat-ui-build marker"
               elif downloaded_build < (20261220, 17):
-                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.17"
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261220.18"
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
               if problem:
@@ -362,7 +362,7 @@ jobs:
           missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          # UI build is a floor (>= 20261220.17), never an exact pin, so a
+          # UI build is a floor (>= 20261220.18), never an exact pin, so a
           # future coordinated UI does not break this workflow. The bundled
           # fallback may still be the previous build until the coordinator
           # syncs the final index into the ZIP; that path warns in
@@ -381,9 +381,9 @@ jobs:
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
           if build < (20261220, 17):
-              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.17 (bundled fallback). Sync the final index.html into the ZIP.")
+              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261220.18 (bundled fallback). Sync the final index.html into the ZIP.")
           else:
-              print(f"Prepared WebView UI verified: build {build} >= 20261220.17, streaming + voice markers present.")
+              print(f"Prepared WebView UI verified: build {build} >= 20261220.18, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -755,9 +755,9 @@ jobs:
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
           if build < (20261220, 17):
-              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.17 (bundled fallback).")
+              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261220.18 (bundled fallback).")
           else:
-              print(f"APK UI build {build} >= 20261220.17.")
+              print(f"APK UI build {build} >= 20261220.18.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
