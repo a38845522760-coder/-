@@ -178,7 +178,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -d '' PY_FILES < <(find huggingface-space -type f -name '*.py' -print0)
+          # Only the modules the APK/UI actually depend on gate the
+          # build; an unrelated broken extra file in the Space must
+          # not kill the Android build.
+          PY_FILES=()
+          for f in app.py agent_api.py agent_browser.py agent_engine.py agent_runtime.py connectors.py credential_vault.py mini_feedback.py; do
+            [ -f "huggingface-space/$f" ] && PY_FILES+=("huggingface-space/$f")
+          done
           if [ "${#PY_FILES[@]}" -gt 0 ]; then
             python -m py_compile "${PY_FILES[@]}"
           fi
@@ -387,7 +393,7 @@ jobs:
             echo "GRADLE_MODE=wrapper" >> "$GITHUB_ENV"
           else
             echo "GRADLE_MODE=standalone" >> "$GITHUB_ENV"
-            if ! command -v gradle >/dev/null 2>&1; then
+            if true; then
               mkdir -p "$RUNNER_TEMP/gradle"
               curl --fail --location --retry 3 \
                 https://services.gradle.org/distributions/gradle-8.9-bin.zip \
@@ -422,12 +428,23 @@ jobs:
           set -euo pipefail
           TASK="assembleDebug"
           OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [ -n "${ALLBAT_KEYSTORE_BASE64:-}" ] && [ -n "${ALLBAT_KEYSTORE_PASSWORD:-}" ] && [ -n "${ALLBAT_KEY_ALIAS:-}" ] && [ -n "${ALLBAT_SIGNING_CERT_SHA256:-}" ]; then
+          SIGNING_PRESENT=0
+          for v in ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS ALLBAT_SIGNING_CERT_SHA256; do
+            [ -n "${!v:-}" ] && SIGNING_PRESENT=$((SIGNING_PRESENT+1))
+          done
+          if [ "$SIGNING_PRESENT" -gt 0 ] && [ "$SIGNING_PRESENT" -lt 4 ]; then
+            echo "::error::Partial signing secrets ($SIGNING_PRESENT of 4 present); refusing to silently downgrade to a debug APK that cannot update the signed app."
+            exit 1
+          fi
+          if [ "$SIGNING_PRESENT" -eq 4 ]; then
+            echo "Signing mode: release (keystore secrets present)"
             mkdir -p app/keystore
             echo "$ALLBAT_KEYSTORE_BASE64" | base64 --decode > app/keystore/allbat-update.p12
-            export ALLBAT_KEYSTORE_FILE="app/keystore/allbat-update.p12"
+            export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
             TASK="assembleRelease"
             OUT_APK="app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "Signing mode: debug (no keystore secrets)"
           fi
           echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
           if [ "$GRADLE_MODE" = "wrapper" ]; then
@@ -458,7 +475,7 @@ jobs:
 
           root = Path(".")
           output = Path("all-bat-android-source-synced.zip")
-          skip_dirs = {".git", ".github", ".gradle", ".idea", "build"}
+          skip_dirs = {".git", ".github", ".gradle", ".idea", "build", "keystore", "huggingface-space"}
           skip_files = {"all-bat-android-source.zip", output.name}
           with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=8) as archive:
               for path in sorted(root.rglob("*")):
@@ -468,6 +485,8 @@ jobs:
                   if any(part in skip_dirs for part in relative.parts):
                       continue
                   if relative.parts[:2] == ("app", "build") or path.name in skip_files:
+                      continue
+                  if path.suffix.lower() in {".p12", ".jks", ".keystore"} or path.name == "keystore.properties":
                       continue
                   archive.write(path, (Path("all-bat-android") / relative).as_posix())
           if not output.is_file() or output.stat().st_size == 0:
