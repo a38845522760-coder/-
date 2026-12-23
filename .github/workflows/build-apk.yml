@@ -1,4 +1,4 @@
-name: Build All Bat APK
+name: Build Hamrah APK
 
 on:
   push:
@@ -147,7 +147,7 @@ jobs:
           MAX_INDEX_BYTES = 5 * 1024 * 1024
           MAX_FEEDBACK_BYTES = 2 * 1024 * 1024
 
-          def get(url: str, max_bytes: int, attempts: int = 4) -> bytes:
+          def get(url: str, max_bytes: int, attempts: int = 1) -> bytes:
               last = None
               for attempt in range(attempts):
                   request = urllib.request.Request(
@@ -230,8 +230,8 @@ jobs:
                   problem = f"index.html is unexpectedly small ({len(index_content)} bytes)"
               elif downloaded_build is None:
                   problem = "Space UI has no parseable allbat-ui-build marker"
-              elif downloaded_build < (20261221, 49):
-                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261221.49"
+              elif downloaded_build < (20261223, 61):
+                  raise SystemExit(f"Space UI build {downloaded_build} is older than the coordinated minimum 20261223.61; deploy UI .61 to the Space before building the APK.")
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
               if problem:
@@ -376,7 +376,7 @@ jobs:
           missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          # UI build is a floor (>= 20261221.49), never an exact pin, so a
+          # UI build is a floor (>= 20261223.61), never an exact pin, so a
           # future coordinated UI does not break this workflow. The bundled
           # fallback may still be the previous build until the coordinator
           # syncs the final index into the ZIP; that path warns in
@@ -394,10 +394,10 @@ jobs:
                   break
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
-          if build < (20261221, 49):
-              print(f"::warning title=Bundled UI below coordinated minimum::Prepared UI build {build} < 20261221.49 (bundled fallback). Sync the final index.html into the ZIP.")
+          if build < (20261223, 61):
+              raise SystemExit(f"Prepared UI build {build} < 20261223.61; refusing to ship an older UI. Deploy UI .61 to the Space (or refresh the bundled index.html) and re-run.")
           else:
-              print(f"Prepared WebView UI verified: build {build} >= 20261221.49, streaming + voice markers present.")
+              print(f"Prepared WebView UI verified: build {build} >= 20261223.61, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -452,7 +452,7 @@ jobs:
           # standalone Gradle 8.9 (the minimum for AGP 8.7.3 in
           # build.gradle.kts) on JDK 17.
           mkdir -p "$RUNNER_TEMP/gradle"
-          curl --fail --location --retry 3 \
+          curl --fail --location \
             https://services.gradle.org/distributions/gradle-8.9-bin.zip \
             --output "$RUNNER_TEMP/gradle/gradle.zip"
           # Official SHA-256 for gradle-8.9-bin.zip (gradle.org/release-checksums):
@@ -695,40 +695,13 @@ jobs:
             echo "version_name=$ALLBAT_VERSION_NAME"
             echo "version_code=$VERSION_CODE"
           } >> "$GITHUB_OUTPUT"
-          echo "Building All Bat $ALLBAT_VERSION_NAME (versionCode $VERSION_CODE, $BUILD_TYPE)"
+          echo "Building Hamrah $ALLBAT_VERSION_NAME (versionCode $VERSION_CODE, $BUILD_TYPE)"
           set +e
           gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee apk-build.log
           GRADLE_STATUS=${PIPESTATUS[0]}
           set -e
-          if [ "$GRADLE_STATUS" -ne 0 ] && [ "$BUILD_TYPE" = "release" ] \
-              && grep -Eiq 'keystore|signing|signRelease|packageRelease|validateSigning|apksigner|password[^ ]* (was )?incorrect|failed to read key|key alias|ALLBAT_SIGNING' apk-build.log; then
-            # Release signing failed despite validation (e.g. a key password
-            # PKCS12 recovery could not distinguish): never end with no APK.
-            echo "::warning title=Debug APK (release signing failed)::Release signing failed in Gradle; retrying as a DEBUG APK instead of producing no APK. It cannot update a release-signed install; fix the signing secrets for a release build."
-            rm -f app/keystore/allbat-update.p12
-            unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
-              ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE \
-              ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY
-            BUILD_TYPE="debug"
-            TASK="assembleDebug"
-            OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
-            ARTIFACT_NAME="all-bat-debug-apk"
-            echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
-            echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
-            echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
-            echo "build_type=debug" >> "$GITHUB_OUTPUT"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              {
-                echo ""
-                echo "## ⚠️ Release signing failed — Debug APK built instead"
-                echo ""
-                echo "Gradle release signing failed, so the build was retried as **Debug** rather than producing no APK."
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
-            set +e
-            gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee -a apk-build.log
-            GRADLE_STATUS=${PIPESTATUS[0]}
-            set -e
+          if [ "$GRADLE_STATUS" -ne 0 ]; then
+            echo "::error::Gradle build failed (type=$BUILD_TYPE). No automatic retry or fallback build is attempted; fix the cause above and re-run the workflow manually."
           fi
           exit "$GRADLE_STATUS"
 
@@ -806,10 +779,10 @@ jobs:
                   break
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
-          if build < (20261221, 49):
-              print(f"::warning title=Bundled UI below coordinated minimum::APK UI build {build} < 20261221.49 (bundled fallback).")
+          if build < (20261223, 61):
+              raise SystemExit(f"APK UI build {build} < 20261223.61; refusing an older UI.")
           else:
-              print(f"APK UI build {build} >= 20261221.49.")
+              print(f"APK UI build {build} >= 20261223.61.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
