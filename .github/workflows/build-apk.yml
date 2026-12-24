@@ -223,8 +223,8 @@ jobs:
           if ui_source == "bundled-fallback":
               fallback_build = ui_build_of(index_content)
               if fallback_build is None or fallback_build < (20261224, 84):
-                  raise SystemExit(f"Space UI download failed and the bundled UI build {fallback_build} is below the coordinated minimum 20261224.84; refresh the bundled index.html in the ZIP or deploy UI .84 to the Space, then re-run.")
-              print(f"Bundled UI fallback verified: build {fallback_build} >= 20261224.84.")
+                  raise SystemExit(f"Space UI download failed and the bundled UI build {fallback_build} is below the coordinated minimum 20261224.85; refresh the bundled index.html in the ZIP or deploy UI .85 to the Space, then re-run.")
+              print(f"Bundled UI fallback verified: build {fallback_build} >= 20261224.85.")
 
           # A downloaded-but-bad Space UI (stale deploy, error page, missing
           # marker, downgrade vs the bundled UI) falls back to the bundled
@@ -242,7 +242,7 @@ jobs:
                   # Not a hard failure: the bundled UI in the ZIP is the
                   # coordinated copy, so fall back to it (validated below)
                   # instead of refusing to build until the Space catches up.
-                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261224.84"
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261224.85"
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
               if problem:
@@ -250,7 +250,7 @@ jobs:
                   if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
                       raise SystemExit(problem + " and the ZIP has no bundled index.html to fall back to.")
                   if bundled_build is None or bundled_build < (20261224, 84):
-                      raise SystemExit(problem + f" and the bundled UI build {bundled_build} is also below the coordinated minimum 20261224.84; refresh the bundled index.html in the ZIP or deploy UI .84 to the Space, then re-run.")
+                      raise SystemExit(problem + f" and the bundled UI build {bundled_build} is also below the coordinated minimum 20261224.85; refresh the bundled index.html in the ZIP or deploy UI .85 to the Space, then re-run.")
                   index_content = BUNDLED_INDEX.read_bytes()
                   revision = ""
                   ui_source = "bundled-fallback"
@@ -389,7 +389,7 @@ jobs:
           missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          # UI build is a floor (>= 20261224.84), never an exact pin, so a
+          # UI build is a floor (>= 20261224.85), never an exact pin, so a
           # future coordinated UI does not break this workflow. The bundled
           # fallback may still be the previous build until the coordinator
           # syncs the final index into the ZIP; that path warns in
@@ -408,9 +408,9 @@ jobs:
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
           if build < (20261224, 84):
-              raise SystemExit(f"Prepared UI build {build} < 20261224.84; refusing to ship an older UI. Deploy UI .84 to the Space (or refresh the bundled index.html) and re-run.")
+              raise SystemExit(f"Prepared UI build {build} < 20261224.85; refusing to ship an older UI. Deploy UI .85 to the Space (or refresh the bundled index.html) and re-run.")
           else:
-              print(f"Prepared WebView UI verified: build {build} >= 20261224.84, streaming + voice markers present.")
+              print(f"Prepared WebView UI verified: build {build} >= 20261224.85, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -697,7 +697,21 @@ jobs:
           # Version identity for the APK and the release manifest: read the
           # coordinated default from build.gradle.kts and pass it explicitly
           # (ALLBAT_VERSION_NAME used to never be set in CI).
-          ALLBAT_VERSION_NAME="$(grep -A2 'configuredVersionName' app/build.gradle.kts | grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | head -n 1 | tr -d '"')"
+          # Parse the coordinated default wherever it sits in the
+          # configuredVersionName block (2-4 numeric parts, optional
+          # suffix — same shape build.gradle.kts accepts). The old
+          # grep -A2 + x.y.z-only pattern broke on any reformat or a
+          # version like 1.36 / 1.35.19-beta.
+          ALLBAT_VERSION_NAME="$(python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+          text = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          block = re.search(r"configuredVersionName.*?(?=\n\n|\nandroid \{)", text, re.S)
+          scope = block.group(0) if block else text
+          m = re.search(r'\?:\s*"([0-9]+(?:\.[0-9]+){1,3}(?:[.-][A-Za-z0-9.-]+)?)"', scope)
+          print(m.group(1) if m else "")
+          PYEOF
+          )"
           test -n "$ALLBAT_VERSION_NAME"
           export ALLBAT_VERSION_NAME
           # Monotonic: run*1000+attempt (old run*100+min(attempt,99)
@@ -757,6 +771,51 @@ jobs:
           # configured secret value and must not be echoed into the log.
           "$APKSIGNER" verify "$APK_PATH"
           echo "APK signature verified with apksigner."
+          # Identity, not just signature validity: the APK must be this
+          # app, at the version the release manifest will claim, and a
+          # release build must never be debuggable.
+          AAPT2=""
+          for candidate in \
+            "${ANDROID_HOME:-}/build-tools/35.0.0/aapt2" \
+            "${ANDROID_SDK_ROOT:-}/build-tools/35.0.0/aapt2"; do
+            if [ -x "$candidate" ]; then AAPT2="$candidate"; break; fi
+          done
+          if [ -z "$AAPT2" ]; then
+            echo "::error::aapt2 not found; cannot verify APK identity."
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          APK_PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          APK_VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+          APK_VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          test "$APK_PACKAGE" = "com.allbat.assistant" || {
+            echo "::error::APK package is '$APK_PACKAGE', expected com.allbat.assistant."
+            exit 1
+          }
+          EXPECTED_VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 1000 + (GITHUB_RUN_ATTEMPT > 999 ? 999 : GITHUB_RUN_ATTEMPT)))
+          test "$APK_VERSION_CODE" = "$EXPECTED_VERSION_CODE" || {
+            echo "::error::APK versionCode $APK_VERSION_CODE != expected $EXPECTED_VERSION_CODE; update.json would lie."
+            exit 1
+          }
+          EXPECTED_VERSION_NAME="$(python3 -c "
+          import re
+          from pathlib import Path
+          text = Path('app/build.gradle.kts').read_text(encoding='utf-8')
+          block = re.search(r'configuredVersionName.*?(?=\n\n|\nandroid \{)', text, re.S)
+          scope = block.group(0) if block else text
+          m = re.search(r'\?:\s*\"([0-9]+(?:\.[0-9]+){1,3}(?:[.-][A-Za-z0-9.-]+)?)\"', scope)
+          print(m.group(1) if m else '')
+          ")"
+          test -n "$EXPECTED_VERSION_NAME"
+          test "$APK_VERSION_NAME" = "$EXPECTED_VERSION_NAME" || {
+            echo "::error::APK versionName $APK_VERSION_NAME != expected $EXPECTED_VERSION_NAME."
+            exit 1
+          }
+          if [ "${APK_BUILD_TYPE:-debug}" = "release" ] && printf '%s\n' "$BADGING" | grep -q '^application-debuggable'; then
+            echo "::error::Release APK is debuggable; refusing to publish it as an update."
+            exit 1
+          fi
+          echo "APK identity verified: $APK_PACKAGE $APK_VERSION_NAME ($APK_VERSION_CODE), build type ${APK_BUILD_TYPE:-debug}."
           APK_PATH="$APK_PATH" python - <<'PY'
           import os
           from pathlib import Path
@@ -793,9 +852,9 @@ jobs:
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
           if build < (20261224, 84):
-              raise SystemExit(f"APK UI build {build} < 20261224.84; refusing an older UI.")
+              raise SystemExit(f"APK UI build {build} < 20261224.85; refusing an older UI.")
           else:
-              print(f"APK UI build {build} >= 20261224.84.")
+              print(f"APK UI build {build} >= 20261224.85.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
@@ -912,8 +971,28 @@ jobs:
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
         run: |
           set -euo pipefail
+          APK_COUNT="$(find release-assets -name '*.apk' -type f | wc -l)"
+          test "$APK_COUNT" -eq 1 || {
+            echo "::error::Expected exactly one APK in the release artifact, found $APK_COUNT."
+            find release-assets -type f -print
+            exit 1
+          }
           APK="$(find release-assets -name '*.apk' -type f | head -n 1)"
           test -s "$APK"
+          # A re-run of an OLD workflow run must not publish over a newer
+          # release: GitHub marks the newest-created release "latest",
+          # and the in-app updater reads releases/latest — an old re-run
+          # would hide every newer update until the next build. Same-tag
+          # re-runs (idempotent asset replace) still proceed.
+          TAG_EARLY="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          LATEST_TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "$TAG_EARLY" ]; then
+            LATEST_BUILD="$(printf '%s' "$LATEST_TAG" | sed -n 's/.*-build\.\([0-9][0-9]*\)\..*/\1/p')"
+            if [ -n "$LATEST_BUILD" ] && [ "$LATEST_BUILD" -gt "$GITHUB_RUN_NUMBER" ]; then
+              echo "::warning title=Stale re-run not published::Latest release $LATEST_TAG is from newer build $LATEST_BUILD; this run ($GITHUB_RUN_NUMBER) will not replace it as latest."
+              exit 0
+            fi
+          fi
           cp "$APK" Hamrah.apk
           TAG="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           python - <<'PY'
