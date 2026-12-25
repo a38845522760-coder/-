@@ -222,9 +222,9 @@ jobs:
 
           if ui_source == "bundled-fallback":
               fallback_build = ui_build_of(index_content)
-              if fallback_build is None or fallback_build < (20261225, 109):
-                  raise SystemExit(f"Space UI download failed and the bundled UI build {fallback_build} is below the coordinated minimum 20261225.109; refresh the bundled index.html in the ZIP or deploy UI .109 to the Space, then re-run.")
-              print(f"Bundled UI fallback verified: build {fallback_build} >= 20261225.109.")
+              if fallback_build is None or fallback_build < (20261225, 111):
+                  raise SystemExit(f"Space UI download failed and the bundled UI build {fallback_build} is below the coordinated minimum 20261225.111; refresh the bundled index.html in the ZIP or deploy UI .111 to the Space, then re-run.")
+              print(f"Bundled UI fallback verified: build {fallback_build} >= 20261225.111.")
 
           # A downloaded-but-bad Space UI (stale deploy, error page, missing
           # marker, downgrade vs the bundled UI) falls back to the bundled
@@ -238,19 +238,19 @@ jobs:
                   problem = f"index.html is unexpectedly small ({len(index_content)} bytes)"
               elif downloaded_build is None:
                   problem = "Space UI has no parseable allbat-ui-build marker"
-              elif downloaded_build < (20261225, 109):
+              elif downloaded_build < (20261225, 111):
                   # Not a hard failure: the bundled UI in the ZIP is the
                   # coordinated copy, so fall back to it (validated below)
                   # instead of refusing to build until the Space catches up.
-                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261225.109"
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261225.111"
               elif bundled_build and downloaded_build < bundled_build:
                   problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
               if problem:
                   print(f"::warning title=Bundled UI fallback::{problem}; building with the index.html bundled in all-bat-android-source.zip instead.")
                   if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
                       raise SystemExit(problem + " and the ZIP has no bundled index.html to fall back to.")
-                  if bundled_build is None or bundled_build < (20261225, 109):
-                      raise SystemExit(problem + f" and the bundled UI build {bundled_build} is also below the coordinated minimum 20261225.109; refresh the bundled index.html in the ZIP or deploy UI .109 to the Space, then re-run.")
+                  if bundled_build is None or bundled_build < (20261225, 111):
+                      raise SystemExit(problem + f" and the bundled UI build {bundled_build} is also below the coordinated minimum 20261225.111; refresh the bundled index.html in the ZIP or deploy UI .111 to the Space, then re-run.")
                   index_content = BUNDLED_INDEX.read_bytes()
                   revision = ""
                   ui_source = "bundled-fallback"
@@ -389,7 +389,7 @@ jobs:
           missing = [marker for marker in required if marker not in lower]
           if missing:
               raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
-          # UI build is a floor (>= 20261225.109), never an exact pin, so a
+          # UI build is a floor (>= 20261225.111), never an exact pin, so a
           # future coordinated UI does not break this workflow. The bundled
           # fallback may still be the previous build until the coordinator
           # syncs the final index into the ZIP; that path warns in
@@ -407,10 +407,10 @@ jobs:
                   break
           if build is None:
               raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
-          if build < (20261225, 109):
-              raise SystemExit(f"Prepared UI build {build} < 20261225.109; refusing to ship an older UI. Deploy UI .109 to the Space (or refresh the bundled index.html) and re-run.")
+          if build < (20261225, 111):
+              raise SystemExit(f"Prepared UI build {build} < 20261225.111; refusing to ship an older UI. Deploy UI .111 to the Space (or refresh the bundled index.html) and re-run.")
           else:
-              print(f"Prepared WebView UI verified: build {build} >= 20261225.109, streaming + voice markers present.")
+              print(f"Prepared WebView UI verified: build {build} >= 20261225.111, streaming + voice markers present.")
           PY
 
           python - <<'PY'
@@ -851,10 +851,10 @@ jobs:
                   break
           if build is None:
               raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
-          if build < (20261225, 109):
-              raise SystemExit(f"APK UI build {build} < 20261225.109; refusing an older UI.")
+          if build < (20261225, 111):
+              raise SystemExit(f"APK UI build {build} < 20261225.111; refusing an older UI.")
           else:
-              print(f"APK UI build {build} >= 20261225.109.")
+              print(f"APK UI build {build} >= 20261225.111.")
           print("APK contents verified: manifest, dex, prepared UI with native bridge.")
           PY
 
